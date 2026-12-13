@@ -1604,7 +1604,7 @@ async function transcribeAudioFile(file) {
     Logger.toast('اینترنت قطع است — فایل در صف انتظار ذخیره شد', 3500);
     return;
   }
-  saveCursor();
+  if (!isRecording) saveCursor();
   enqueueTxJob({
     kind: 'file',
     blob: file,
