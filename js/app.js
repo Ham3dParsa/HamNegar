@@ -857,9 +857,33 @@ function handleRealtimeEnd(snap, onInterim){
   }, RT_RESTART_BASE_MS * rtRestarts);
 }
 let isTranscribing=false;
-let transcribingAbort=null;
-let discardRecording=false; // cancel during rec: drop the blob instead of transcribing
-// ticket 15 — actionbar variant A: hero morph + pause/resume + cancel visible during rec AND transcribing + BIG timer chip
+let clearEpoch=0;
+const txQueue=[];
+let activeTxJob=null;
+let txWorkerRunning=false;
+let txJobSeq=0;
+function isTxQueuedVoice(voiceId){
+  if (!voiceId) return false;
+  if (activeTxJob?.voiceId === voiceId && !activeTxJob.cancelled) return true;
+  return txQueue.some((j) => j.voiceId === voiceId && !j.cancelled);
+}
+function syncTxProgressUI(){
+  const qEl = $('progress-queue');
+  const cEl = $('progress-cancel');
+  const queued = txQueue.length;
+  const active = !!activeTxJob;
+  if (qEl) {
+    qEl.hidden = queued === 0;
+    if (queued > 0) qEl.textContent = `${fa(queued)} در صف`;
+  }
+  if (cEl) {
+    cEl.hidden = !active;
+  }
+}
+$('progress-cancel')?.addEventListener('click', () => {
+  if (activeTxJob) activeTxJob.abortCtrl?.abort();
+});
+// ticket 15 — actionbar variant A: hero morph + pause/resume + cancel visible during rec + BIG timer chip
 let recStartMs=0, recTimerId=null, accumulatedRecMs=0, recSegmentStartMs=0;
 function getRecElapsedMs(){
   if (!recSegmentStartMs) return accumulatedRecMs;
@@ -919,15 +943,16 @@ function recTimerReset(){
 function syncActionbar(){
   const mic=els.btnMic, cb=els.btnCancel, pb=els.btnPause, tm=document.getElementById('mic-timer');
   if(!mic) return;
-  const active = isRecording || isTranscribing;
+  const active = isRecording;
   els.actionbar?.classList.toggle('is-active', active);
-  if (els.btnUploadAudio) els.btnUploadAudio.disabled = active;
-  if ($('tools-toggle')) $('tools-toggle').disabled = active;
+  if (els.btnUploadAudio) els.btnUploadAudio.disabled = false;
+  if ($('tools-toggle')) $('tools-toggle').disabled = isRecording;
   mic.classList.toggle('recording', isRecording);
   mic.classList.toggle('paused', isRecording && isPaused);
-  mic.classList.toggle('transcribing', isTranscribing);
-  mic.setAttribute('aria-busy', active ? 'true' : 'false');
-  mic.setAttribute('aria-label', isRecording ? (isPaused ? 'پایان ضبط و تبدیل' : 'توقف و تبدیل') : isTranscribing ? 'در حال تبدیل' : 'شروع ضبط');
+  mic.classList.remove('transcribing');
+  mic.disabled = false;
+  mic.setAttribute('aria-busy', isRecording ? 'true' : 'false');
+  mic.setAttribute('aria-label', isRecording ? (isPaused ? 'پایان ضبط و تبدیل' : 'توقف و تبدیل') : 'شروع ضبط');
   if(pb){
     const showPause = isRecording && Audio.canPause();
     pb.hidden = !showPause;
@@ -944,15 +969,13 @@ function syncActionbar(){
   }
   if(tm) tm.hidden=!active;
   updateHistoryButtons();
+  syncTxProgressUI();
   if (typeof pendingVoicesCache !== 'undefined' && pendingVoicesCache.length) renderPendingVoices();
 }
-function setMicBusy(busy){
-  isTranscribing = busy;
-  if (els.btnMic) {
-    els.btnMic.disabled = busy;
-  }
+function syncTxState(){
+  isTranscribing = !!activeTxJob || txQueue.length > 0;
   syncActionbar();
-  if (els.output) els.output.setAttribute('aria-busy', busy ? 'true' : 'false');
+  if (els.output) els.output.setAttribute('aria-busy', isTranscribing ? 'true' : 'false');
   syncRecStrip();
 }
 function shakeMic(){
@@ -967,8 +990,6 @@ async function startRecording(){
   if (isRecording || recordingStarting || Audio.isRecording()) { Logger.toast('⏳ در حال شروع ضبط…', 1200); return; }
   setToolsOpen(false);
   setBehaviorOpen(false);
-  discardRecording = false; // defensive: a missed onStop must never discard a later recording
-  if (isTranscribing) { shakeMic(); Logger.toast('⏳ صبر کن — تبدیل ادامه دارد…', 2000); return; }
   saveCursor();
   const s=Storage.getSettings();
   const sttReady = hasReadySttConfig();
@@ -986,7 +1007,7 @@ async function startRecording(){
   let snap=null;
   recordingStarting = true;
   try{
-    snap = { id: ++rtVersion, startMs: 0, durationMs: 0, basePos: selStart, before: els.output.value.slice(0, selStart), after: els.output.value.slice(selEnd), archived:'', committed:'', pending:'', keyless: keylessPreview };
+    snap = { id: ++rtVersion, epoch: clearEpoch, discarded: false, startMs: 0, durationMs: 0, basePos: selStart, before: els.output.value.slice(0, selStart), after: els.output.value.slice(selEnd), archived:'', committed:'', pending:'', keyless: keylessPreview };
     rtSnap = snap;
     const audioStartMeta = await Audio.start({ onStop: (blob, audioMeta)=> handleTranscription(blob, snap, audioMeta) });
     snap.startMs = performance.now();
@@ -1087,30 +1108,33 @@ function stopRecording(){
   recTimerStop(); // capture exact active elapsedMs excluding pause
   if (snap) snap.durationMs = Math.round(accumulatedRecMs);
   Audio.stop(); isRecording=false; isPaused=false; rtPaused=false;
-  setMicBusy(true);
-  transcribingAbort = new AbortController();
   els.btnMic.classList.remove('realtime-active');
+  recTimerReset();
   syncActionbar();
   stopVAD();
-  if (discardRecording) mainWaveIdle();
+  if (snap?.discarded || !isTranscribing) mainWaveIdle();
   else mainWaveTranscribing();
   Realtime.stop();
   rtClearRestart(); rtRestarts = 0; rtFatal = false; // ticket/106: user stopped — no restart after onend
-  setTimeout(()=>{ if(els.livePreview) els.livePreview.classList.remove('on'); if(els.liveBadge) els.liveBadge.classList.remove('on'); },900);
+  setTimeout(()=>{ if (!isRecording) { if(els.livePreview) els.livePreview.classList.remove('on'); if(els.liveBadge) els.liveBadge.classList.remove('on'); } },900);
   if(snap && (snap.archived || snap.committed || snap.pending)){
     const cursor = snap.basePos + ((snap.archived||'') + snap.committed + snap.pending).length;
     selStart=selEnd=cursor;
   }
-  Logger.setStatus('⏳ در حال تبدیل...','warn');
+  if (!snap?.discarded) {
+    Logger.setStatus('⏳ در حال تبدیل (می‌توانی بلافاصله دوباره صحبت کنی)…','warn');
+  }
 }
 els.btnMic.onclick=()=> {
-  if (isTranscribing) { shakeMic(); Logger.toast('⏳ صبر کن — تبدیل ادامه دارد…', 2000); return; }
   isRecording?stopRecording():startRecording();
 };
 function cancelTranscription(){
-  if (isRecording) { discardRecording = true; stopRecording(); return; } // variant A: cancel works mid-recording (discard)
-  if (transcribingAbort) transcribingAbort.abort();
-  // UI handled in handleTranscription catch — keep abort signal until finally
+  if (isRecording) {
+    if (rtSnap) rtSnap.discarded = true;
+    stopRecording();
+    return;
+  }
+  if (activeTxJob) activeTxJob.abortCtrl?.abort();
 }
 els.btnCancel?.addEventListener('click', cancelTranscription);
 // Recording-cancel is the LAST Esc resort (ticket/2x layering: tr-panel → tools-pop / behavior-pop → diff sheet → modal → cancel).
@@ -1126,58 +1150,339 @@ document.addEventListener('keydown', (e)=>{
   if (bpop && !bpop.hidden){ e.preventDefault(); setBehaviorOpen(false); $('behavior-toggle')?.focus?.(); return; }
   if (els.modal && els.modal.style.display === 'flex') return; // modal owns Esc
   if (isInspectorOpen() && window.innerWidth < 1080){ e.preventDefault(); setInspectorOpen(false); return; }
-  if (isRecording || (isTranscribing && transcribingAbort)){ e.preventDefault(); e.stopPropagation(); cancelTranscription(); }
+  if (isRecording || activeTxJob){ e.preventDefault(); e.stopPropagation(); cancelTranscription(); }
 });
 function startVAD(){ if(vadTimer) { clearTimeout(vadTimer); vadTimer=null; } let quiet=0; const loop=()=>{ const an=Audio.getAnalyser(); if(!isRecording||isPaused||!an) return; const d=new Uint8Array(an.frequencyBinCount); an.getByteFrequencyData(d); const avg=d.reduce((a,b)=>a+b,0)/d.length; if(avg<12) quiet+=250; else quiet=0; if(quiet>1400){ Logger.log('debug','VAD سکوت — ارسال'); stopRecording(); return; } vadTimer=setTimeout(loop,250); }; vadTimer=setTimeout(loop,500); }
 function stopVAD(){ if(vadTimer) clearTimeout(vadTimer); vadTimer=null; }
 
-async function handleTranscription(blob, snap, audioMeta){
-  const snapId = snap?.id;
-  const isStale = snap && snapId !== rtVersion;
-  if(isStale){ Logger.log('debug','stale transcription ignored',{ snapId, current: rtVersion }); return; }
-  if(discardRecording){
-    discardRecording = false;
-    Logger.log('info','recording discarded by user',{ snapId: snapId||null });
-    Logger.toast('ضبط دور ریخته شد', 1500); Logger.setStatus('لغو شد','warn'); Logger.dismissProgress(0);
-    setMicBusy(false); transcribingAbort = null;
-    recTimerReset(); mainWaveIdle();
-    if(!snap || snapId===rtVersion){ rtSnap=null; }
-    if(els.liveFinal) els.liveFinal.textContent=''; if(els.liveInterim) els.liveInterim.textContent=''; if(els.livePreview) els.livePreview.classList.remove('on');
+function maybeFocusOutput(){
+  const ae = document.activeElement;
+  if (!ae || ae === els.output || ae === els.btnMic || ae === document.body) {
+    try { els.output?.focus?.({ preventScroll: true }); } catch {}
+  }
+}
+
+function shiftSnapsAfterEdit(editPos, delta, excludeSnapId) {
+  if (!delta) return;
+  if (rtSnap && rtSnap.id !== excludeSnapId && rtSnap.basePos >= editPos) {
+    rtSnap.basePos = Math.max(0, rtSnap.basePos + delta);
+    rtSnap.before = els.output.value.slice(0, rtSnap.basePos);
+  }
+  for (const j of txQueue) {
+    if (j.snap && j.snap.id !== excludeSnapId && j.snap.basePos >= editPos) {
+      j.snap.basePos = Math.max(0, j.snap.basePos + delta);
+      j.snap.before = els.output.value.slice(0, j.snap.basePos);
+    }
+  }
+}
+
+function insertJobText(job, rawResultText) {
+  const s = Storage.getSettings();
+  const snap = job.snap;
+  const o = els.output.value;
+
+  if (job.kind === 'mic' && s.realtime && snap) {
+    const finalText = rawResultText.trim();
+    const preview = (snap.archived || '') + snap.committed + snap.pending;
+    const expected = snap.before + preview + snap.after;
+    if (o === expected) {
+      els.output.value = snap.before + finalText + snap.after;
+      const cursor = snap.basePos + finalText.length;
+      els.output.setSelectionRange(cursor, cursor);
+      selStart = selEnd = cursor;
+    } else if (preview && o.slice(snap.basePos, snap.basePos + preview.length) === preview) {
+      els.output.value = o.slice(0, snap.basePos) + finalText + o.slice(snap.basePos + preview.length);
+      const delta = finalText.length - preview.length;
+      const editEnd = snap.basePos + preview.length;
+      if (selStart >= editEnd) {
+        selStart = Math.max(0, selStart + delta);
+        selEnd = Math.max(0, selEnd + delta);
+      }
+      shiftSnapsAfterEdit(editEnd, delta, snap.id);
+      if (!isRecording) els.output.setSelectionRange(selStart, selEnd);
+    } else {
+      Logger.log('warn', 'realtime manual edit before final — fallback to cursor insert', { snapId: snap.id });
+      const ps = Math.min(selStart, o.length), pe = Math.min(selEnd, o.length);
+      const sep = ps > 0 && !/\s$/.test(o.slice(0, ps)) && !/^\s/.test(finalText) ? ' ' : '';
+      const ins = sep + finalText;
+      els.output.value = o.substring(0, ps) + ins + o.substring(pe);
+      const cur = ps + ins.length;
+      selStart = selEnd = cur;
+      shiftSnapsAfterEdit(pe, ins.length - (pe - ps), snap.id);
+      if (!isRecording) els.output.setSelectionRange(cur, cur);
+    }
+    Logger.log('info', 'realtime polished', { snapId: snap.id, preview: preview.slice(0, 80), final: finalText.slice(0, 80) });
     return;
   }
-  // busy is set in stopRecording; keep VAD path safe without creating duplicate controller
-  if (!isTranscribing) { setMicBusy(true); if (!transcribingAbort) transcribingAbort = new AbortController(); mainWaveTranscribing(); }
-  if(blob.size < 800){
-    Logger.setStatus('صدایی ضبط نشد','warn',{ log: true }); Logger.toast('صدایی نیست');
-    Logger.dismissProgress(800);
-    setMicBusy(false); transcribingAbort = null;
-    recTimerReset(); syncActionbar(); mainWaveIdle();
-    if(!snap || snapId===rtVersion){ rtSnap=null; }
-    if(els.liveFinal) els.liveFinal.textContent=''; if(els.liveInterim) els.liveInterim.textContent=''; if(els.livePreview) els.livePreview.classList.remove('on');
+
+  const trimmed = rawResultText.trim();
+  const ps = Math.min(selStart, o.length), pe = Math.min(selEnd, o.length);
+  let inserted = rawResultText;
+  if (job.kind === 'file' || job.kind === 'retry') {
+    const sep = ps > 0 && !/\s$/.test(o.slice(0, ps)) ? '\n' : '';
+    inserted = sep + trimmed;
+  } else {
+    const sep = ps > 0 && !/\s$/.test(o.slice(0, ps)) && !/^\s/.test(trimmed) ? ' ' : '';
+    inserted = sep + trimmed;
+  }
+  els.output.value = o.substring(0, ps) + inserted + o.substring(pe);
+  const cur = ps + inserted.length;
+  selStart = selEnd = cur;
+  shiftSnapsAfterEdit(pe, inserted.length - (pe - ps), snap?.id);
+  if (!isRecording) els.output.setSelectionRange(cur, cur);
+}
+
+function enqueueTxJob(jobSpec) {
+  const job = {
+    id: ++txJobSeq,
+    kind: jobSpec.kind || 'mic',
+    blob: jobSpec.blob,
+    snap: jobSpec.snap || null,
+    audioMeta: jobSpec.audioMeta || null,
+    durationMs: jobSpec.durationMs || 0,
+    name: jobSpec.name || '',
+    voiceId: jobSpec.voiceId || null,
+    epoch: jobSpec.epoch ?? clearEpoch,
+    abortCtrl: null,
+    cancelled: false,
+  };
+  txQueue.push(job);
+  syncTxState();
+  if (!isRecording) mainWaveTranscribing();
+  if (job.kind === 'retry') renderPendingVoices();
+  void processTxQueue();
+  return job;
+}
+
+async function processTxQueue() {
+  if (txWorkerRunning) return;
+  txWorkerRunning = true;
+  try {
+    while (txQueue.length > 0) {
+      const job = txQueue.shift();
+      if (!job || job.cancelled || job.epoch !== clearEpoch) {
+        syncTxState();
+        continue;
+      }
+      activeTxJob = job;
+      job.abortCtrl = new AbortController();
+      syncTxState();
+      if (!isRecording) mainWaveTranscribing();
+      if (job.kind === 'retry') renderPendingVoices();
+
+      try {
+        const signal = job.abortCtrl.signal;
+        const tStart = performance.now();
+        if (job.kind === 'file') {
+          Logger.groupRun('📎 تبدیل فایل صوتی');
+          Logger.setStatus(`در حال تبدیل فایل «${job.name.slice(0, 28)}»…`, 'warn');
+        } else if (job.kind === 'retry') {
+          Logger.groupRun('🔄 تلاش مجدد صدا');
+          Logger.setStatus('در حال تلاش مجدد برای تبدیل صدای ذخیره‌شده…', 'warn');
+        } else {
+          Logger.groupRun('🎙 رونویسی');
+          Logger.log('info', '[صدا] ضبط آماده شد', {
+            mime: job.audioMeta?.mimeType || job.blob.type || 'audio/webm',
+            kbps: job.audioMeta?.audioBitsPerSecond ? Math.round(job.audioMeta.audioBitsPerSecond / 1000) : null,
+            sampleRate: job.audioMeta?.sampleRate || null,
+            channels: job.audioMeta?.channelCount || null,
+            sizeKB: +(job.blob.size / 1024).toFixed(1),
+            durationMs: job.durationMs,
+            chunks: job.audioMeta?.chunkCount ?? null,
+          });
+          if (job.audioMeta?.warnings?.length) {
+            Logger.log('warn', '[صدا] هشدار کدک/تحلیلگر', { warnings: job.audioMeta.warnings });
+          }
+        }
+
+        const { text, engine, polishModel } = await Transcription.transcribe(job.blob, {
+          durationMs: job.durationMs,
+          signal,
+        });
+        if (job.cancelled || job.epoch !== clearEpoch) {
+          throw Object.assign(new Error('stale'), { code: 'STALE', aborted: true });
+        }
+        if (signal.aborted) {
+          throw Object.assign(new Error('لغو شد'), { code: 'ABORTED', aborted: true });
+        }
+        if (!text) {
+          if (job.kind === 'retry' && job.voiceId) {
+            await VoiceQueue.updateReason(job.voiceId, 'متنی از این صدا استخراج نشد — می‌توانی پخش کنی یا حذفش کنی', 0);
+          }
+          Logger.setStatus(job.kind === 'file' ? 'متنی از فایل استخراج نشد' : 'متنی برنگشت', 'warn', { log: true });
+          Logger.toast(job.kind === 'file' ? 'متنی در فایل پیدا نشد' : 'متنی نیست', 3000);
+          if (txQueue.length === 0) Logger.dismissProgress(800);
+          throw Object.assign(new Error('متنی نیست'), { code: 'EMPTY', aborted: false });
+        }
+
+        insertJobText(job, text);
+        maybeFocusOutput();
+        if (!isRecording) saveCursor();
+        editorHistory.push(els.output.value);
+        if (job.snap && rtSnap?.id === job.snap.id && !isRecording) rtSnap = null;
+        if (!isRecording) {
+          if (els.liveFinal) els.liveFinal.textContent = '';
+          if (els.liveInterim) els.liveInterim.textContent = '';
+        }
+        els.output.dispatchEvent(new Event('input'));
+        Storage.saveDraft(els.output.value);
+        Quota.render(els.quotaGrid, { period: Dashboard.getPeriod() });
+        Dashboard.renderOverall();
+        if (job.kind === 'retry' && job.voiceId) {
+          await VoiceQueue.remove(job.voiceId);
+        }
+
+        const s = Storage.getSettings();
+        const polInfo = polishModel ? ` + پالیش ${polishModel}` : (s.polishEnabled ? ' + پالیش محلی' : '');
+        const okLabel = job.kind === 'file'
+          ? `فایل با ${engine}${polInfo} تبدیل شد`
+          : job.kind === 'retry'
+            ? `صدای ذخیره‌شده با ${engine}${polInfo} درج شد`
+            : `با ${engine}${polInfo} درج شد`;
+        Logger.setStatus(okLabel, 'success');
+        if (txQueue.length === 0) Logger.dismissProgress(2600);
+        const copied = await tryAutocopy(text.trim());
+        const toastBase = job.kind === 'file'
+          ? 'متن فایل درج'
+          : job.kind === 'retry'
+            ? 'صدای ذخیره‌شده تبدیل و درج'
+            : 'درج';
+        if (!s.autocopy) Logger.toast(`${toastBase} شد`);
+        else if (copied) Logger.toast(`${toastBase} و کپی شد`);
+        Logger.log('success', '[نتیجه] متن ثبت شد', {
+          kind: job.kind,
+          id: job.voiceId || undefined,
+          name: job.name || undefined,
+          engine,
+          polishModel,
+          totalMs: Math.round(performance.now() - tStart),
+          chars: text.length,
+          preview: text.trim().slice(0, 140),
+        });
+      } catch (err) {
+        if (job.cancelled || err.code === 'STALE') {
+          if (txQueue.length === 0) Logger.dismissProgress(0);
+        } else if (err.code === 'EMPTY') {
+          // already handled
+        } else if (err.aborted || err.code === 'ABORTED' || job.abortCtrl?.signal.aborted) {
+          if (job.kind === 'retry' && job.voiceId) {
+            await VoiceQueue.updateReason(job.voiceId, 'تلاش مجدد متوقف شد — صدا همچنان محفوظ است', 0);
+            Logger.toast('تلاش مجدد متوقف شد — صدا محفوظ ماند', 2600);
+            Logger.setStatus('تلاش مجدد متوقف شد — صدا محفوظ ماند', 'warn');
+          } else {
+            Logger.log('info', 'transcribe aborted — preserving recorded blob', { msg: err.message, snapId: job.snap?.id, size: job.blob?.size });
+            await preservePendingVoice({
+              blob: job.blob,
+              durationMs: job.durationMs,
+              name: job.name || '',
+              reason: 'ارسال متوقف شد — صدا محفوظ است؛ هر زمان بخواهی می‌توانی دوباره تبدیل یا حذف کنی',
+              statusCode: 0,
+            });
+            Logger.toast('ارسال متوقف شد — صدایت ذخیره ماند', 3200);
+            Logger.setStatus('ارسال متوقف شد — صدا در صف انتظار ذخیره ماند', 'warn');
+          }
+          if (txQueue.length === 0) Logger.dismissProgress(0);
+        } else {
+          Logger.log('error', 'transcribe failed', { kind: job.kind, id: job.voiceId || undefined, msg: err.message, status: err.status });
+          if (err.status === 429) {
+            setInspectorOpen(true);
+            setQuotaExpanded(true);
+            try { Quota.render(els.quotaGrid, { period: Dashboard.getPeriod() }); } catch {}
+            try { Dashboard.renderOverall(); } catch {}
+            try { refreshQuotaStrip(); } catch {}
+          }
+          const h = errorHintFor(err);
+          if (job.kind === 'retry' && job.voiceId) {
+            await VoiceQueue.updateReason(job.voiceId, h, err.status || 0);
+            Logger.setStatus(`خطا در تلاش مجدد — ${h}`, 'error');
+            Logger.toast(`صدا محفوظ ماند — ${h}`, 4000);
+          } else {
+            await preservePendingVoice({
+              blob: job.blob,
+              durationMs: job.durationMs,
+              name: job.name || '',
+              reason: h,
+              statusCode: err.status || 0,
+            });
+            Logger.setStatus(`صدایت ذخیره شد — ${h}`, 'error');
+            Logger.toast(`صدایت ذخیره شد — ${h}`, 4500);
+          }
+          if (txQueue.length === 0) Logger.dismissProgress(3500);
+        }
+      } finally {
+        activeTxJob = null;
+        if (job.kind === 'mic' && job.snap && rtSnap?.id === job.snap.id && !isRecording) {
+          rtSnap = null;
+        }
+        syncTxState();
+        if (!isRecording && txQueue.length === 0) mainWaveIdle();
+        await refreshPendingVoices();
+      }
+    }
+  } finally {
+    txWorkerRunning = false;
+    syncTxState();
+  }
+}
+
+async function handleTranscription(blob, snap, audioMeta){
+  const snapId = snap?.id;
+  if (snap && snap.epoch !== clearEpoch) {
+    Logger.log('debug', 'stale transcription ignored after clear', { snapId, epoch: snap.epoch, clearEpoch });
+    return;
+  }
+  if (snap?.discarded) {
+    Logger.log('info', 'recording discarded by user', { snapId: snapId || null });
+    Logger.toast('ضبط دور ریخته شد', 1500);
+    if (!isRecording && !activeTxJob && txQueue.length === 0) {
+      Logger.setStatus('لغو شد', 'warn');
+      Logger.dismissProgress(0);
+      mainWaveIdle();
+    }
+    if (rtSnap?.id === snapId && !isRecording) {
+      rtSnap = null;
+      if (els.liveFinal) els.liveFinal.textContent = '';
+      if (els.liveInterim) els.liveInterim.textContent = '';
+      if (els.livePreview) els.livePreview.classList.remove('on');
+    }
+    return;
+  }
+  if (blob.size < 800) {
+    Logger.setStatus('صدایی ضبط نشد', 'warn', { log: true });
+    Logger.toast('صدایی نیست');
+    if (!activeTxJob && txQueue.length === 0) Logger.dismissProgress(800);
+    if (!isRecording && !activeTxJob && txQueue.length === 0) mainWaveIdle();
+    if (rtSnap?.id === snapId && !isRecording) {
+      rtSnap = null;
+      if (els.liveFinal) els.liveFinal.textContent = '';
+      if (els.liveInterim) els.liveInterim.textContent = '';
+      if (els.livePreview) els.livePreview.classList.remove('on');
+    }
     return;
   }
   const durationMs = snap?.durationMs || (snap?.startMs ? Math.round(performance.now() - snap.startMs) : 0);
   // keyless preview session — preserve the recorded blob too so entering a key
   // lets the user convert what they just said without re-recording.
-  {
-    if(snap?.keyless && !hasReadySttConfig()){
-      await preservePendingVoice({
-        blob,
-        durationMs,
-        reason: 'کلید API ثبت نشده — پس از وارد کردن کلید، «تلاش مجدد» را بزن',
-        statusCode: 401,
-      });
-      Logger.log('info','keyless stop — audio preserved + key prompt',{snapId: snapId||null});
-      Logger.dismissProgress(0);
-      setMicBusy(false); transcribingAbort = null;
-      recTimerReset(); syncActionbar(); mainWaveIdle();
-      if(!snap || snapId===rtVersion){ rtSnap=null; }
-      if(els.liveFinal) els.liveFinal.textContent=''; if(els.liveInterim) els.liveInterim.textContent=''; if(els.livePreview) els.livePreview.classList.remove('on');
-      Logger.setStatus('صدایت ذخیره شد — برای تبدیل دقیق یک کلید رایگان وارد کن','warn');
-      Logger.toast('صدایت ذخیره شد — پس از وارد کردن کلید «تلاش مجدد» را بزن', 4000);
-      openModal('keys');
-      return;
+  if (snap?.keyless && !hasReadySttConfig()) {
+    await preservePendingVoice({
+      blob,
+      durationMs,
+      reason: 'کلید API ثبت نشده — پس از وارد کردن کلید، «تلاش مجدد» را بزن',
+      statusCode: 401,
+    });
+    Logger.log('info', 'keyless stop — audio preserved + key prompt', { snapId: snapId || null });
+    if (!activeTxJob && txQueue.length === 0) Logger.dismissProgress(0);
+    if (!isRecording && !activeTxJob && txQueue.length === 0) mainWaveIdle();
+    if (rtSnap?.id === snapId && !isRecording) {
+      rtSnap = null;
+      if (els.liveFinal) els.liveFinal.textContent = '';
+      if (els.liveInterim) els.liveInterim.textContent = '';
+      if (els.livePreview) els.livePreview.classList.remove('on');
     }
+    Logger.setStatus('صدایت ذخیره شد — برای تبدیل دقیق یک کلید رایگان وارد کن', 'warn');
+    Logger.toast('صدایت ذخیره شد — پس از وارد کردن کلید «تلاش مجدد» را بزن', 4000);
+    openModal('keys');
+    return;
   }
   // Fast offline guard: preserve audio immediately without waiting for fetch timeout
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
@@ -1190,117 +1495,24 @@ async function handleTranscription(blob, snap, audioMeta){
     Logger.log('warn', 'offline at stop — voice preserved', { size: blob.size, durationMs });
     Logger.setStatus('آفلاین — صدای شما ذخیره شد تا با بازگشت اینترنت تبدیل شود', 'warn');
     Logger.toast('اینترنت قطع است — صدایت امن ذخیره شد', 4000);
-    Logger.dismissProgress(0);
-    setMicBusy(false); transcribingAbort = null;
-    recTimerReset(); syncActionbar(); mainWaveIdle();
-    if(!snap || snapId===rtVersion){ rtSnap=null; }
-    if(els.liveFinal) els.liveFinal.textContent=''; if(els.liveInterim) els.liveInterim.textContent=''; if(els.livePreview) els.livePreview.classList.remove('on');
+    if (!activeTxJob && txQueue.length === 0) Logger.dismissProgress(0);
+    if (!isRecording && !activeTxJob && txQueue.length === 0) mainWaveIdle();
+    if (rtSnap?.id === snapId && !isRecording) {
+      rtSnap = null;
+      if (els.liveFinal) els.liveFinal.textContent = '';
+      if (els.liveInterim) els.liveInterim.textContent = '';
+      if (els.livePreview) els.livePreview.classList.remove('on');
+    }
     return;
   }
-  try{
-    const signal = transcribingAbort?.signal;
-    Logger.groupRun('🎙 رونویسی');
-    Logger.log('info', '[صدا] ضبط آماده شد', {
-      mime: audioMeta?.mimeType || blob.type || 'audio/webm',
-      kbps: audioMeta?.audioBitsPerSecond ? Math.round(audioMeta.audioBitsPerSecond / 1000) : null,
-      sampleRate: audioMeta?.sampleRate || null,
-      channels: audioMeta?.channelCount || null,
-      sizeKB: +(blob.size / 1024).toFixed(1),
-      durationMs,
-      chunks: audioMeta?.chunkCount ?? null,
-    });
-    if (audioMeta?.warnings?.length) {
-      Logger.log('warn', '[صدا] هشدار کدک/تحلیلگر', { warnings: audioMeta.warnings });
-    }
-    const tStart = performance.now();
-    const { text, engine, polishModel } = await Transcription.transcribe(blob, { durationMs, signal });
-    if(snap && snapId !== rtVersion){ Logger.log('debug','stale resolve after transcribe ignored',{ snapId, current: rtVersion }); throw Object.assign(new Error('stale'), { code:'STALE', aborted:true }); }
-    if (signal?.aborted) { throw Object.assign(new Error('لغو شد'), { code:'ABORTED', aborted:true }); }
-    if(!text){ Logger.setStatus('متنی برنگشت','warn'); Logger.toast('متنی نیست'); Logger.dismissProgress(800); throw Object.assign(new Error('متنی نیست'), { code:'EMPTY', aborted:false }); }
-    const s=Storage.getSettings();
-    if(s.realtime && snap){
-      const finalText = text.trim();
-      const expected = snap.before + (snap.archived || '') + snap.committed + snap.pending + snap.after;
-      if(els.output.value !== expected){
-        Logger.log('warn','realtime manual edit before final — fallback to cursor insert',{ snapId });
-        const o=els.output.value, ps=Math.min(selStart,o.length), pe=Math.min(selEnd,o.length);
-        els.output.value=o.substring(0,ps)+finalText+o.substring(pe);
-        els.output.setSelectionRange(ps+finalText.length,ps+finalText.length);
-      } else {
-        els.output.value = snap.before + finalText + snap.after;
-        const cursor = snap.basePos + finalText.length;
-        els.output.setSelectionRange(cursor, cursor);
-      }
-      Logger.log('info','realtime polished',{snapId, preview:((snap.archived||'')+snap.committed+snap.pending).slice(0,80), final: finalText.slice(0,80)});
-    } else {
-      const o=els.output.value, ps=Math.min(selStart,o.length), pe=Math.min(selEnd,o.length); els.output.value=o.substring(0,ps)+text+o.substring(pe); els.output.setSelectionRange(ps+text.length,ps+text.length);
-    }
-    els.output.focus(); saveCursor();
-    editorHistory.push(els.output.value);
-    if(!snap || snapId===rtVersion){ rtSnap=null; }
-    if(els.liveFinal) els.liveFinal.textContent=''; if(els.liveInterim) els.liveInterim.textContent=''; els.output.dispatchEvent(new Event('input'));
-    Storage.saveDraft(els.output.value);
-    Quota.render(els.quotaGrid, { period: Dashboard.getPeriod() });
-    Dashboard.renderOverall();
-    const polInfo = polishModel ? ` + پالیش ${polishModel}` : (s.polishEnabled ? ' + پالیش محلی' : '');
-    Logger.setStatus(`با ${engine}${polInfo} درج شد`, 'success');
-    Logger.dismissProgress(2600);
-    const copied = await tryAutocopy(text);
-    if (!Storage.getSettings().autocopy) Logger.toast('درج شد');
-    else if (copied) Logger.toast('درج و کپی شد');
-    Logger.log('success', '[نتیجه] متن ثبت شد', {
-      engine,
-      polishModel,
-      totalMs: Math.round(performance.now() - tStart),
-      chars: text.length,
-      preview: text.trim().slice(0, 140),
-    });
-  }catch(err){
-    if (err.code === 'STALE') {
-      Logger.dismissProgress(0);
-    } else if (err.code === 'EMPTY') {
-      // already handled
-    } else if (err.aborted || err.code === 'ABORTED' || transcribingAbort?.signal.aborted) {
-      Logger.log('info','transcribe aborted — preserving recorded blob',{msg:err.message, snapId, size: blob.size});
-      await preservePendingVoice({
-        blob,
-        durationMs,
-        reason: 'ارسال متوقف شد — صدا محفوظ است؛ هر زمان بخواهی می‌توانی دوباره تبدیل یا حذف کنی',
-        statusCode: 0,
-      });
-      Logger.toast('ارسال متوقف شد — صدایت ذخیره ماند', 3200);
-      Logger.dismissProgress(0);
-      Logger.setStatus('ارسال متوقف شد — صدا در صف انتظار ذخیره ماند','warn');
-    } else {
-      Logger.log('error','transcribe failed',{msg:err.message, status:err.status});
-      if(err.status === 429){
-        setInspectorOpen(true);
-        setQuotaExpanded(true);
-        try{ Quota.render(els.quotaGrid, { period: Dashboard.getPeriod() }); }catch{}
-        try{ Dashboard.renderOverall(); }catch{}
-        try{ refreshQuotaStrip(); }catch{}
-      }
-      const h = errorHintFor(err);
-      await preservePendingVoice({
-        blob,
-        durationMs,
-        reason: h,
-        statusCode: err.status || 0,
-      });
-      Logger.setStatus(`صدایت ذخیره شد — ${h}`,'error');
-      Logger.toast(`صدایت ذخیره شد — ${h}`, 4500);
-      Logger.dismissProgress(3500);
-    }
-  } finally {
-    setMicBusy(false);
-    recTimerReset(); syncActionbar();
-    mainWaveIdle();
-    transcribingAbort = null;
-    if(!snap || snapId===rtVersion){ rtSnap=null; }
-    if(els.liveFinal) els.liveFinal.textContent='';
-    if(els.liveInterim) els.liveInterim.textContent='';
-    if(els.livePreview) els.livePreview.classList.remove('on');
-  }
+  enqueueTxJob({
+    kind: 'mic',
+    blob,
+    snap,
+    audioMeta,
+    durationMs,
+    epoch: snap?.epoch ?? clearEpoch,
+  });
 }
 
 function micErrorHint(err) {
@@ -1349,10 +1561,6 @@ async function tryAutocopy(text) {
 const MAX_AUDIO_BYTES = 24 * 1024 * 1024;
 async function transcribeAudioFile(file) {
   if (!file) return;
-  if (isRecording || isTranscribing) {
-    Logger.toast('صبر کن تا ضبط یا تبدیل فعلی تمام شود', 2000);
-    return;
-  }
   if (!hasReadySttConfig()) {
     const hasSomeKey = hasAnyConfiguredKey();
     Logger.toast(hasSomeKey ? 'یک مدل صوتی Google یا Groq را در زنجیره فعال کن' : 'برای تبدیل فایل صوتی ابتدا یک کلید رایگان Google AI Studio وارد کن', 3400);
@@ -1364,97 +1572,28 @@ async function transcribeAudioFile(file) {
     Logger.setStatus('فایل صوتی بزرگ‌تر از حد مجاز است', 'warn');
     return;
   }
-  saveCursor();
-  setMicBusy(true);
-  mainWaveTranscribing();
-  transcribingAbort = new AbortController();
-  Logger.setStatus(`در حال تبدیل فایل «${file.name.slice(0, 28)}»…`, 'warn');
-  try {
-    const signal = transcribingAbort.signal;
-    Logger.groupRun('📎 تبدیل فایل صوتی');
-    const tStart = performance.now();
-    const { text, engine, polishModel } = await Transcription.transcribe(file, { durationMs: 0, signal });
-    if (signal.aborted) throw Object.assign(new Error('لغو شد'), { code: 'ABORTED', aborted: true });
-    if (!text) {
-      Logger.setStatus('متنی از فایل استخراج نشد', 'warn', { log: true });
-      Logger.toast('متنی در فایل پیدا نشد');
-      Logger.dismissProgress(800);
-      return;
-    }
-    const o = els.output.value;
-    const ps = Math.min(selStart, o.length), pe = Math.min(selEnd, o.length);
-    const sep = ps > 0 && !/\s$/.test(o.slice(0, ps)) ? '\n' : '';
-    const inserted = sep + text.trim();
-    els.output.value = o.substring(0, ps) + inserted + o.substring(pe);
-    const cur = ps + inserted.length;
-    els.output.setSelectionRange(cur, cur);
-    els.output.focus();
-    saveCursor();
-    editorHistory.push(els.output.value);
-    els.output.dispatchEvent(new Event('input'));
-    Storage.saveDraft(els.output.value);
-    Quota.render(els.quotaGrid, { period: Dashboard.getPeriod() });
-    Dashboard.renderOverall();
-    const s = Storage.getSettings();
-    const polInfo = polishModel ? ` + پالیش ${polishModel}` : (s.polishEnabled ? ' + پالیش محلی' : '');
-    Logger.setStatus(`فایل با ${engine}${polInfo} تبدیل شد`, 'success');
-    const copied = await tryAutocopy(text.trim());
-    if (!s.autocopy) Logger.toast('متن فایل درج شد');
-    else if (copied) Logger.toast('متن فایل درج و کپی شد');
-    Logger.dismissProgress(2600);
-    Logger.log('success', '[نتیجه] متن ثبت شد', {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    await preservePendingVoice({
+      blob: file,
+      durationMs: 0,
       name: file.name,
-      engine,
-      polishModel,
-      totalMs: Math.round(performance.now() - tStart),
-      chars: text.length,
-      preview: text.trim().slice(0, 140),
+      reason: 'اینترنت قطع است — فایل امن ذخیره شد؛ پس از وصل شدن شبکه «تلاش مجدد» را بزن',
+      statusCode: 0,
     });
-  } catch (err) {
-    if (err.aborted || err.code === 'ABORTED' || transcribingAbort?.signal.aborted) {
-      Logger.log('info', 'file transcribe aborted — preserved', { name: file.name });
-      await preservePendingVoice({
-        blob: file,
-        durationMs: 0,
-        name: file.name,
-        reason: 'ارسال فایل متوقف شد — آماده تلاش مجدد یا حذف',
-        statusCode: 0,
-      });
-      Logger.toast('تبدیل فایل متوقف شد — در صف انتظار ذخیره ماند', 3000);
-      Logger.dismissProgress(0);
-      Logger.setStatus('تبدیل فایل متوقف شد — ذخیره ماند', 'warn');
-    } else {
-      Logger.log('error', 'file transcribe failed', { name: file.name, msg: err.message, status: err.status });
-      if (err.status === 429) {
-        setInspectorOpen(true);
-        setQuotaExpanded(true);
-        try { Quota.render(els.quotaGrid, { period: Dashboard.getPeriod() }); } catch {}
-        try { Dashboard.renderOverall(); } catch {}
-        try { refreshQuotaStrip(); } catch {}
-      }
-      const h = errorHintFor(err);
-      await preservePendingVoice({
-        blob: file,
-        durationMs: 0,
-        name: file.name,
-        reason: h,
-        statusCode: err.status || 0,
-      });
-      Logger.setStatus(`فایل ذخیره ماند — ${h}`, 'error');
-      Logger.toast(`فایل ذخیره ماند — ${h}`, 4200);
-      Logger.dismissProgress(3500);
-    }
-  } finally {
-    setMicBusy(false);
-    recTimerReset();
-    syncActionbar();
-    mainWaveIdle();
-    transcribingAbort = null;
+    Logger.toast('اینترنت قطع است — فایل در صف انتظار ذخیره شد', 3500);
+    return;
   }
+  saveCursor();
+  enqueueTxJob({
+    kind: 'file',
+    blob: file,
+    durationMs: 0,
+    name: file.name,
+    epoch: clearEpoch,
+  });
 }
 els.btnUploadAudio?.addEventListener('click', () => {
   setToolsOpen(false);
-  if (isRecording || isTranscribing) { Logger.toast('صبر کن تا ضبط یا تبدیل فعلی تمام شود', 1800); return; }
   if (!hasReadySttConfig()) {
     const hasSomeKey = hasAnyConfiguredKey();
     Logger.toast(hasSomeKey ? 'یک مدل صوتی Google یا Groq را در زنجیره فعال کن' : 'برای تبدیل فایل صوتی ابتدا یک کلید رایگان وارد کن', 3200);
@@ -1472,7 +1611,6 @@ els.audioFileInput?.addEventListener('change', (e) => {
 // --- Offline / Failed Voice Preservation Vault (IndexedDB-backed) ---
 let pendingVoicesCache = [];
 let activeVoiceAudio = null, activeVoiceId = null, activeVoiceUrl = null;
-let retryingVoiceId = null;
 
 function stopVoicePlayback() {
   if (activeVoiceAudio) {
@@ -1583,9 +1721,19 @@ function downloadPendingVoice(item) {
 
 async function cancelPendingVoice(item) {
   if (!item) return;
-  if (retryingVoiceId === item.id) cancelTranscription();
+  for (let i = txQueue.length - 1; i >= 0; i--) {
+    if (txQueue[i].voiceId === item.id) {
+      txQueue[i].cancelled = true;
+      txQueue.splice(i, 1);
+    }
+  }
+  if (activeTxJob?.voiceId === item.id) {
+    activeTxJob.cancelled = true;
+    activeTxJob.abortCtrl?.abort();
+  }
   if (activeVoiceId === item.id) stopVoicePlayback();
   await VoiceQueue.remove(item.id);
+  syncTxState();
   await refreshPendingVoices();
   Logger.toast('صدای ذخیره‌شده لغو و حذف شد', 5000, {
     actionLabel: 'واگرد',
@@ -1597,14 +1745,14 @@ async function cancelPendingVoice(item) {
   });
 }
 
-async function retryPendingVoice(id) {
+async function retryPendingVoice(id, { silentIfQueued = false } = {}) {
   const item = await VoiceQueue.get(id);
   if (!item?.blob) {
     await refreshPendingVoices();
     return false;
   }
-  if (isRecording || isTranscribing) {
-    Logger.toast('صبر کن تا ضبط یا تبدیل فعلی تمام شود', 2000);
+  if (isTxQueuedVoice(id)) {
+    if (!silentIfQueued) Logger.toast('این صدا در صف تبدیل است', 1600);
     return false;
   }
   if (!hasReadySttConfig()) {
@@ -1618,98 +1766,39 @@ async function retryPendingVoice(id) {
     return false;
   }
   if (activeVoiceId === id) stopVoicePlayback();
-  saveCursor();
-  retryingVoiceId = id;
-  setMicBusy(true);
-  mainWaveTranscribing();
-  transcribingAbort = new AbortController();
-  renderPendingVoices();
-  Logger.setStatus('در حال تلاش مجدد برای تبدیل صدای ذخیره‌شده…', 'warn');
-  try {
-    const signal = transcribingAbort.signal;
-    Logger.groupRun('🔄 تلاش مجدد صدا');
-    const tStart = performance.now();
-    const { text, engine, polishModel } = await Transcription.transcribe(item.blob, {
-      durationMs: item.durationMs || 0,
-      signal,
-    });
-    if (signal.aborted) throw Object.assign(new Error('لغو شد'), { code: 'ABORTED', aborted: true });
-    if (!text) {
-      await VoiceQueue.updateReason(id, 'متنی از این صدا استخراج نشد — می‌توانی پخش کنی یا حذفش کنی', 0);
-      Logger.setStatus('متنی از صدا استخراج نشد', 'warn', { log: true });
-      Logger.toast('متنی از این صدا برنگشت', 3000);
-      Logger.dismissProgress(800);
-      return false;
-    }
-    const o = els.output.value;
-    const ps = Math.min(selStart, o.length), pe = Math.min(selEnd, o.length);
-    const sep = ps > 0 && !/\s$/.test(o.slice(0, ps)) ? '\n' : '';
-    const inserted = sep + text.trim();
-    els.output.value = o.substring(0, ps) + inserted + o.substring(pe);
-    const cur = ps + inserted.length;
-    els.output.setSelectionRange(cur, cur);
-    els.output.focus();
-    saveCursor();
-    editorHistory.push(els.output.value);
-    els.output.dispatchEvent(new Event('input'));
-    Storage.saveDraft(els.output.value);
-    Quota.render(els.quotaGrid, { period: Dashboard.getPeriod() });
-    Dashboard.renderOverall();
-    await VoiceQueue.remove(id);
-    const s = Storage.getSettings();
-    const polInfo = polishModel ? ` + پالیش ${polishModel}` : (s.polishEnabled ? ' + پالیش محلی' : '');
-    Logger.setStatus(`صدای ذخیره‌شده با ${engine}${polInfo} درج شد`, 'success');
-    const copied = await tryAutocopy(text.trim());
-    if (!s.autocopy) Logger.toast('صدای ذخیره‌شده تبدیل و درج شد');
-    else if (copied) Logger.toast('صدای ذخیره‌شده تبدیل و کپی شد');
-    Logger.dismissProgress(2600);
-    Logger.log('success', '[نتیجه] متن ثبت شد', {
-      id,
-      engine,
-      polishModel,
-      totalMs: Math.round(performance.now() - tStart),
-      chars: text.length,
-      preview: text.trim().slice(0, 140),
-    });
-    return true;
-  } catch (err) {
-    if (err.aborted || err.code === 'ABORTED' || transcribingAbort?.signal.aborted) {
-      await VoiceQueue.updateReason(id, 'تلاش مجدد متوقف شد — صدا همچنان محفوظ است', 0);
-      Logger.toast('تلاش مجدد متوقف شد — صدا محفوظ ماند', 2600);
-      Logger.dismissProgress(0);
-      Logger.setStatus('تلاش مجدد متوقف شد — صدا محفوظ ماند', 'warn');
-      return false;
-    }
-    Logger.log('error', 'pending voice retry failed', { id, msg: err.message, status: err.status });
-    if (err.status === 429) {
-      setInspectorOpen(true);
-      setQuotaExpanded(true);
-      try { Quota.render(els.quotaGrid, { period: Dashboard.getPeriod() }); } catch {}
-      try { Dashboard.renderOverall(); } catch {}
-      try { refreshQuotaStrip(); } catch {}
-    }
-    const h = errorHintFor(err);
-    await VoiceQueue.updateReason(id, h, err.status || 0);
-    Logger.setStatus(`خطا در تلاش مجدد — ${h}`, 'error');
-    Logger.toast(`صدا محفوظ ماند — ${h}`, 4000);
-    Logger.dismissProgress(3500);
-    return false;
-  } finally {
-    retryingVoiceId = null;
-    setMicBusy(false);
-    recTimerReset();
-    syncActionbar();
-    mainWaveIdle();
-    transcribingAbort = null;
-    await refreshPendingVoices();
-  }
+  if (!isRecording) saveCursor();
+  enqueueTxJob({
+    kind: 'retry',
+    voiceId: id,
+    blob: item.blob,
+    durationMs: item.durationMs || 0,
+    name: item.name || '',
+    epoch: clearEpoch,
+  });
+  return true;
 }
 
 async function retryAllPendingVoices() {
+  if (!hasReadySttConfig()) {
+    const hasSomeKey = hasAnyConfiguredKey();
+    Logger.toast(hasSomeKey ? 'یک مدل صوتی Google یا Groq را در زنجیره فعال کن' : 'ابتدا یک کلید رایگان وارد کن تا صداها تبدیل شوند', 3200);
+    openModal(hasSomeKey ? 'pipeline' : 'keys');
+    return;
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    Logger.toast('هنوز به اینترنت وصل نیستی — صداها امن ذخیره مانده‌اند', 3200);
+    return;
+  }
   const queue = [...pendingVoicesCache].reverse(); // chronological order
+  let added = 0;
   for (const item of queue) {
-    const ok = await retryPendingVoice(item.id);
-    if (!ok) break;
+    if (!isTxQueuedVoice(item.id)) {
+      const ok = await retryPendingVoice(item.id, { silentIfQueued: true });
+      if (ok) added++;
+    }
+  }
+  if (added > 1) {
+    Logger.toast(`${fa(added)} صدا به صف تبدیل اضافه شد`, 2400);
   }
 }
 
@@ -1736,14 +1825,17 @@ function renderPendingVoices() {
   }
   if (els.btnRetryAllVoices) {
     els.btnRetryAllVoices.hidden = items.length < 2;
-    els.btnRetryAllVoices.disabled = isRecording || isTranscribing || !online;
+    const allQueued = items.every((it) => isTxQueuedVoice(it.id));
+    els.btnRetryAllVoices.disabled = !online || allQueued;
   }
   list.textContent = '';
   for (const item of items) {
     const card = document.createElement('article');
-    const isThisRetrying = retryingVoiceId === item.id;
+    const isThisActive = activeTxJob?.voiceId === item.id && !activeTxJob.cancelled;
+    const isThisQueued = !isThisActive && txQueue.some((j) => j.voiceId === item.id && !j.cancelled);
+    const isThisBusy = isThisActive || isThisQueued;
     const isPlaying = activeVoiceId === item.id;
-    card.className = 'voice-card' + (isThisRetrying ? ' is-retrying' : '') + (isPlaying ? ' is-playing' : '');
+    card.className = 'voice-card' + (isThisBusy ? ' is-retrying' : '') + (isPlaying ? ' is-playing' : '');
 
     const top = document.createElement('div');
     top.className = 'voice-card__top';
@@ -1775,12 +1867,21 @@ function renderPendingVoices() {
 
     const retryBtn = document.createElement('button');
     retryBtn.type = 'button';
-    retryBtn.className = (isThisRetrying ? 'btn-ghost' : 'btn-primary') + ' btn-xs vc-retry';
-    setBtnLabel(retryBtn, isThisRetrying ? IC_STOP : IC_RETRY, isThisRetrying ? 'توقف تلاش' : 'تلاش مجدد');
-    retryBtn.disabled = !isThisRetrying && (isRecording || isTranscribing);
+    retryBtn.className = (isThisBusy ? 'btn-ghost' : 'btn-primary') + ' btn-xs vc-retry';
+    setBtnLabel(retryBtn, isThisBusy ? IC_STOP : IC_RETRY, isThisActive ? 'توقف تلاش' : isThisQueued ? 'لغو صف' : 'تلاش مجدد');
+    retryBtn.disabled = !online && !isThisBusy;
     retryBtn.addEventListener('click', () => {
-      if (isThisRetrying) cancelTranscription();
-      else retryPendingVoice(item.id);
+      if (isThisActive) {
+        activeTxJob.abortCtrl?.abort();
+      } else if (isThisQueued) {
+        for (let i = txQueue.length - 1; i >= 0; i--) {
+          if (txQueue[i].voiceId === item.id) txQueue.splice(i, 1);
+        }
+        syncTxState();
+        renderPendingVoices();
+      } else {
+        retryPendingVoice(item.id);
+      }
     });
 
     const playBtn = document.createElement('button');
@@ -1820,7 +1921,7 @@ async function refreshPendingVoices() {
 els.btnRetryAllVoices?.addEventListener('click', retryAllPendingVoices);
 window.addEventListener('online', async () => {
   await refreshPendingVoices();
-  if (pendingVoicesCache.length > 0 && !isRecording && !isTranscribing) {
+  if (pendingVoicesCache.length > 0 && !isRecording) {
     Logger.setStatus('اتصال برقرار شد — صداهای ذخیره‌شده آماده تبدیل‌اند', 'info');
     Logger.toast(
       `اینترنت وصل شد — ${fa(pendingVoicesCache.length)} صدای ذخیره‌شده آماده است`,
@@ -1870,8 +1971,10 @@ els.btnClear.onclick = () => {
   setBehaviorOpen(false);
   setToolsOpen(false);
   if (isRecording || isTranscribing) {
+    clearEpoch++;
     rtVersion++;
-    cancelTranscription();
+    if (isRecording) cancelTranscription();
+    if (activeTxJob) activeTxJob.abortCtrl?.abort();
   }
   const prevText = els.output.value;
   els.output.value = '';

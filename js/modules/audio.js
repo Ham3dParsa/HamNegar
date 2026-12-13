@@ -172,9 +172,16 @@ export const Audio = {
     const cb = onStopCb;
     const sessionChunks = mr?._sessionChunks || audioChunks;
     const fallbackMime = mr?._resolvedMime || 'audio/webm';
+    const stream = micStream;
+    const ctx = audioCtx;
+    const src = audioSource;
     mediaRecorder = null;
     onStopCb = null;
     audioChunks = [];
+    micStream = null;
+    audioCtx = null;
+    analyser = null;
+    audioSource = null;
 
     // Wait briefly for MediaRecorder's async ondataavailable + onstop BEFORE tearing down tracks,
     // and NEVER wipe sessionChunks before mr.onstop builds the Blob!
@@ -211,9 +218,9 @@ export const Audio = {
 
     await stopPromise;
 
-    if (audioSource) { try { audioSource.disconnect(); } catch {} audioSource = null; }
-    if (micStream) { try { micStream.getTracks().forEach(t => t.stop()); } catch {} micStream = null; }
-    if (audioCtx) { const c = audioCtx; audioCtx = null; analyser = null; try { await c.close(); } catch {} }
+    if (src) { try { src.disconnect(); } catch {} }
+    if (stream) { try { stream.getTracks().forEach(t => t.stop()); } catch {} }
+    if (ctx) { try { await ctx.close(); } catch {} }
   },
   getAnalyser() { return analyser; },
   getStream() { return micStream; },

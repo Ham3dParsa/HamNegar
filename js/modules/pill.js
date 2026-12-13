@@ -37,13 +37,28 @@ const fmtTimer = (ms) => {
   return fa(`${mm}:${ss}`);
 };
 
-let state = 'idle'; // idle|recording|sending|success|error
-let discardRecording = false;
-let aborter = null;
+let state = 'idle'; // idle|recording|success|error
+let recordingStarting = false;
+let currentRec = null;
+const pillQueue = [];
+let activePillJob = null;
+let pillWorkerRunning = false;
 let startMs = 0;
 let timerId = 0;
 let lastText = '';
 let waveRenderer = null;
+
+function isSending() {
+  return !!activePillJob || pillQueue.length > 0;
+}
+
+function syncSendingBadge() {
+  if (els.pill) {
+    els.pill.dataset.sending = isSending() ? 'true' : 'false';
+  }
+  const busy = state === 'recording' || isSending();
+  if (els.cancel) els.cancel.hidden = !busy;
+}
 
 function toast(msg, ms = 2500) {
   if (!els.toast) return;
@@ -60,16 +75,14 @@ function setState(next, statusText = '') {
     const labels = {
       idle: 'میکروفون — شروع ضبط',
       recording: 'در حال ضبط — کلیک برای توقف',
-      sending: 'در حال تبدیل…',
       success: 'موفق — کلیک برای ضبط دوباره',
       error: 'خطا — کلیک برای تلاش دوباره',
     };
     els.pill.setAttribute('aria-label', labels[next] || labels.idle);
   }
-  const busy = next === 'recording' || next === 'sending';
-  if (els.cancel) els.cancel.hidden = !busy;
+  syncSendingBadge();
   if (els.timer) {
-    const showTimer = next === 'recording' || next === 'sending';
+    const showTimer = next === 'recording';
     els.timer.hidden = !showTimer;
     els.timer.classList.toggle('live', next === 'recording');
   }
@@ -134,112 +147,136 @@ function hasBatchKey() {
 }
 
 async function startRecording() {
-  if (state === 'recording' || state === 'sending') {
-    toast('⏳ صبر کن — تبدیل ادامه دارد…', 2000);
+  if (state === 'recording' || recordingStarting || Audio.isRecording()) {
+    toast('⏳ در حال شروع ضبط…', 1200);
     return;
   }
-  discardRecording = false;
   if (!hasBatchKey()) {
     setState('error', 'کلید STT نیست');
     toast('کلید STT نیست — تنظیمات را چک کن', 3000);
     return;
   }
+  recordingStarting = true;
+  const recMeta = { discarded: false, startMs: 0, durationMs: 0 };
+  currentRec = recMeta;
   try {
-    await Audio.start({ onStop: handleAudioStop });
+    await Audio.start({ onStop: (blob) => handleAudioStop(blob, recMeta) });
+    recMeta.startMs = performance.now();
     timerStart();
     setState('recording', '🔴 در حال ضبط…');
     waveLive();
   } catch (e) {
+    if (currentRec === recMeta) currentRec = null;
     const msg = (e && e.message) || 'میکروفون در دسترس نیست';
     setState('error', 'خطای میکروفون');
     toast(`میکروفون خطا: ${msg.slice(0, 80)}`, 3500);
     waveIdle();
+  } finally {
+    recordingStarting = false;
   }
 }
 
 function stopRecording() {
   if (state !== 'recording') return;
+  if (currentRec && currentRec.startMs) {
+    currentRec.durationMs = Math.round(performance.now() - currentRec.startMs);
+  }
+  const wasDiscarded = !!currentRec?.discarded;
+  currentRec = null;
+  timerStop();
   try { Audio.stop(); } catch {}
   waveIdle();
-  // Transcription starts in handleAudioStop (MediaRecorder onstop callback).
-  // Show sending immediately so cancel stays available across the gap.
-  setState('sending', '⏳ در حال تبدیل…');
+  setState('idle', wasDiscarded ? '' : '⏳ در حال تبدیل…');
 }
 
 function cancelAll() {
   if (state === 'recording') {
-    discardRecording = true;
-    try { Audio.stop(); } catch {}
-    waveIdle();
-    return; // handleAudioStop discards the blob and resets UI
+    if (currentRec) currentRec.discarded = true;
+    stopRecording();
+    return;
   }
-  if (state === 'sending' && aborter) {
-    try { aborter.abort(); } catch {}
+  if (activePillJob?.aborter) {
+    try { activePillJob.aborter.abort(); } catch {}
   }
 }
 
-async function handleAudioStop(blob) {
-  if (discardRecording) {
-    discardRecording = false;
-    timerStop();
-    aborter = null;
-    waveIdle();
-    setState('idle', '');
-    refreshIdleEngine();
+async function processPillQueue() {
+  if (pillWorkerRunning) return;
+  pillWorkerRunning = true;
+  try {
+    while (pillQueue.length > 0) {
+      const job = pillQueue.shift();
+      activePillJob = job;
+      job.aborter = new AbortController();
+      syncSendingBadge();
+      const totalWaiting = pillQueue.length + 1;
+      if (state !== 'recording' && els.status) {
+        els.status.textContent = totalWaiting > 1 ? `⏳ در حال تبدیل (${fa(totalWaiting)} در صف)…` : '⏳ در حال تبدیل…';
+      }
+      try {
+        const { text, engine, polishModel } = await Transcription.transcribe(job.blob, {
+          durationMs: job.durationMs,
+          signal: job.aborter.signal,
+        });
+        if (job.aborter.signal.aborted) throw Object.assign(new Error('لغو شد'), { aborted: true });
+        if (!text || !text.trim()) throw Object.assign(new Error('متنی نیست'), { status: 500 });
+        lastText = text;
+        if (els.text) els.text.textContent = text;
+        if (els.bubble) els.bubble.hidden = false;
+        const polInfo = polishModel ? ` + ${polishModel}` : '';
+        if (els.engine) els.engine.textContent = `${engine}${polInfo}`;
+        if (state !== 'recording') setState('success', `✅ با ${engine} نشست`);
+        else if (els.status) els.status.textContent = `✅ با ${engine} نشست`;
+        toast('درج شد', 2000);
+        refreshQuotaDot();
+        if (Storage.getSettings().autocopy) {
+          try { await navigator.clipboard.writeText(text); } catch {}
+        }
+        if (await tauriPaste(text)) toast('در برنامه فعال درج شد', 2000);
+      } catch (err) {
+        if ((err && err.aborted) || job.aborter?.signal.aborted) {
+          if (state !== 'recording') setState('idle', 'لغو شد');
+          refreshIdleEngine();
+          toast('لغو شد', 1500);
+        } else {
+          const msg = (err && err.message) || 'خطای نامشخص';
+          let h = 'کلید/اینترنت را چک کن';
+          if (err && err.status === 429) h = 'سهمیه پر — کمی صبر کن';
+          else if (err && err.status === 404) h = 'مدل پیدا نشد';
+          else if (err && (err.status === 401 || err.status === 403)) h = 'کلید نامعتبر';
+          if (err && err.status === 429) { try { refreshQuotaDot(); } catch {} }
+          if (state !== 'recording') setState('error', `❌ ${msg.slice(0, 60)}`);
+          toast(`❌ ${msg.slice(0, 60)} — ${h}`, 3500);
+        }
+      } finally {
+        activePillJob = null;
+        syncSendingBadge();
+      }
+    }
+  } finally {
+    pillWorkerRunning = false;
+    syncSendingBadge();
+  }
+}
+
+async function handleAudioStop(blob, recMeta) {
+  if (recMeta?.discarded) {
+    if (state !== 'recording') {
+      setState('idle', '');
+      refreshIdleEngine();
+    }
     toast('ضبط دور ریخته شد', 1500);
     return;
   }
   if (!blob || blob.size < 800) {
-    timerStop();
-    aborter = null;
-    waveIdle();
-    setState('error', 'صدایی ضبط نشد');
+    if (state !== 'recording') setState('error', 'صدایی ضبط نشد');
     toast('صدایی نیست', 2000);
     return;
   }
-  const durationMs = startMs ? Math.round(performance.now() - startMs) : 0;
-  setState('sending', '⏳ در حال تبدیل…');
-  aborter = new AbortController();
-  try {
-    const { text, engine, polishModel } = await Transcription.transcribe(blob, {
-      durationMs,
-      signal: aborter.signal,
-    });
-    if (aborter.signal.aborted) throw Object.assign(new Error('لغو شد'), { aborted: true });
-    if (!text || !text.trim()) throw Object.assign(new Error('متنی نیست'), { status: 500 });
-    lastText = text;
-    if (els.text) els.text.textContent = text;
-    if (els.bubble) els.bubble.hidden = false;
-    const polInfo = polishModel ? ` + ${polishModel}` : '';
-    if (els.engine) els.engine.textContent = `${engine}${polInfo}`;
-    timerStop();
-    setState('success', `✅ با ${engine} نشست`);
-    toast('درج شد', 2000);
-    refreshQuotaDot();
-    if (Storage.getSettings().autocopy) {
-      try { await navigator.clipboard.writeText(text); } catch {}
-    }
-    if (await tauriPaste(text)) toast('در برنامه فعال درج شد', 2000);
-  } catch (err) {
-    timerStop();
-    if ((err && err.aborted) || aborter?.signal.aborted) {
-      setState('idle', 'لغو شد');
-      refreshIdleEngine();
-      toast('لغو شد', 1500);
-    } else {
-      const msg = (err && err.message) || 'خطای نامشخص';
-      let h = 'کلید/اینترنت را چک کن';
-      if (err && err.status === 429) h = 'سهمیه پر — کمی صبر کن';
-      else if (err && err.status === 404) h = 'مدل پیدا نشد';
-      else if (err && (err.status === 401 || err.status === 403)) h = 'کلید نامعتبر';
-      if (err && err.status === 429) { try{ refreshQuotaDot(); }catch{} }
-      setState('error', `❌ ${msg.slice(0, 60)}`);
-      toast(`❌ ${msg.slice(0, 60)} — ${h}`, 3500);
-    }
-  } finally {
-    aborter = null;
-    waveIdle();
-  }
+  const durationMs = recMeta?.durationMs || (recMeta?.startMs ? Math.round(performance.now() - recMeta.startMs) : 0);
+  pillQueue.push({ blob, durationMs, aborter: null });
+  syncSendingBadge();
+  void processPillQueue();
 }
 
 async function copyResult() {
@@ -298,8 +335,7 @@ function makeDraggable() {
 
 function toggleMic() {
   if (state === 'recording') stopRecording();
-  else if (state === 'idle' || state === 'success' || state === 'error') startRecording();
-  else if (state === 'sending') toast('⏳ صبر کن — تبدیل ادامه دارد…', 1500);
+  else startRecording();
 }
 
 // Tauri bridge (ticket 36) — contract for shell P1, web path byte-identical:
@@ -334,7 +370,7 @@ function bindKeys() {
     const t = e.target;
     const inField = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable);
     if (e.key === 'Escape') {
-      if (state === 'recording' || state === 'sending') {
+      if (state === 'recording' || isSending()) {
         e.preventDefault();
         cancelAll();
       }
