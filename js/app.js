@@ -1324,7 +1324,9 @@ async function processTxQueue() {
           if (els.liveFinal) els.liveFinal.textContent = '';
           if (els.liveInterim) els.liveInterim.textContent = '';
         }
+        const savedSel = [selStart, selEnd];
         els.output.dispatchEvent(new Event('input'));
+        if (isRecording) [selStart, selEnd] = savedSel;
         Storage.saveDraft(els.output.value);
         Quota.render(els.quotaGrid, { period: Dashboard.getPeriod() });
         Dashboard.renderOverall();
@@ -1828,6 +1830,8 @@ function renderPendingVoices() {
     const allQueued = items.every((it) => isTxQueuedVoice(it.id));
     els.btnRetryAllVoices.disabled = !online || allQueued;
   }
+  const prevListScroll = list.scrollTop;
+  const prevBoxScroll = box.scrollTop;
   list.textContent = '';
   for (const item of items) {
     const card = document.createElement('article');
@@ -1907,6 +1911,8 @@ function renderPendingVoices() {
     card.append(top, reason, actions);
     list.appendChild(card);
   }
+  list.scrollTop = prevListScroll;
+  box.scrollTop = prevBoxScroll;
 }
 
 async function refreshPendingVoices() {
