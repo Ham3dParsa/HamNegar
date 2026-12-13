@@ -111,8 +111,12 @@
           <span class="stt-progress__title">
             <span class="stt-progress__pulse" aria-hidden="true"></span>
             <span id="progress-label">در حال تبدیل…</span>
+            <span id="progress-queue" class="stt-progress__queue" hidden></span>
           </span>
-          <span id="progress-step"></span>
+          <div class="stt-progress__meta">
+            <span id="progress-step"></span>
+            <button type="button" id="progress-cancel" class="btn-ghost btn-xs" hidden title="توقف تبدیل فعلی (صدا محفوظ می‌ماند)" aria-label="توقف تبدیل فعلی">توقف</button>
+          </div>
         </div>
         <ol class="stt-progress__steps" id="progress-steps">
           <li class="chain-step"><span class="rank">۱</span><span class="step-lbl">Groq</span><span class="step-icon" aria-hidden="true"></span></li>

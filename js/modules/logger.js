@@ -62,6 +62,7 @@ let progressBar = null;
 let progressLabel = null;
 let progressStep = null;
 let progressSteps = null;
+let progressDismissTimer = null;
 
 // Compact live progress (ticket/compact-live-progress): full chain stored here,
 // but only a max-2-pill window (current + next) is rendered into #progress-steps.
@@ -263,6 +264,7 @@ export const Logger = {
     }, ms);
   },
   setProgress({ state, index, total, label, engine }) {
+    if (progressDismissTimer) { clearTimeout(progressDismissTimer); progressDismissTimer = null; }
     if (!progressEl) progressEl = document.getElementById('stt-progress');
     if (!progressEl) return;
     if (!progressBar) progressBar = document.getElementById('progress-bar');
@@ -301,6 +303,7 @@ export const Logger = {
     if (state === 'failed' && statusDot) statusDot.className = 'dot warn';
   },
   rebuildProgress(chain) {
+    if (progressDismissTimer) { clearTimeout(progressDismissTimer); progressDismissTimer = null; }
     if (!progressSteps) progressSteps = document.getElementById('progress-steps');
     if (!progressSteps || !Array.isArray(chain)) return;
     // Store the full chain internally; render only the max-2-pill window
@@ -313,9 +316,10 @@ export const Logger = {
     renderProgressWindow();
   },
   dismissProgress(delay = 0) {
+    if (progressDismissTimer) { clearTimeout(progressDismissTimer); progressDismissTimer = null; }
     const el = progressEl || document.getElementById('stt-progress');
     if (!el) return;
-    const hide = () => { el.hidden = true; };
-    if (delay) setTimeout(hide, delay); else hide();
+    const hide = () => { progressDismissTimer = null; el.hidden = true; };
+    if (delay) progressDismissTimer = setTimeout(hide, delay); else hide();
   },
 };

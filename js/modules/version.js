@@ -1,3 +1,3 @@
 // Module: version — Single source of truth for app version
-export const VERSION = '0.6.61';
-export const BUILD = '2026-11-25';
+export const VERSION = '0.6.62';
+export const BUILD = '2026-12-13';
