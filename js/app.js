@@ -1186,10 +1186,19 @@ function insertJobText(job, rawResultText) {
     const preview = (snap.archived || '') + snap.committed + snap.pending;
     const expected = snap.before + preview + snap.after;
     if (o === expected) {
+      const delta = finalText.length - preview.length;
+      const editEnd = snap.basePos + preview.length;
       els.output.value = snap.before + finalText + snap.after;
+      if (selStart >= editEnd) {
+        selStart = Math.max(0, selStart + delta);
+        selEnd = Math.max(0, selEnd + delta);
+      }
+      shiftSnapsAfterEdit(editEnd, delta, snap.id);
       const cursor = snap.basePos + finalText.length;
-      els.output.setSelectionRange(cursor, cursor);
-      selStart = selEnd = cursor;
+      if (!isRecording) {
+        selStart = selEnd = cursor;
+        els.output.setSelectionRange(cursor, cursor);
+      }
     } else if (preview && o.slice(snap.basePos, snap.basePos + preview.length) === preview) {
       els.output.value = o.slice(0, snap.basePos) + finalText + o.slice(snap.basePos + preview.length);
       const delta = finalText.length - preview.length;
@@ -1261,6 +1270,15 @@ async function processTxQueue() {
     while (txQueue.length > 0) {
       const job = txQueue.shift();
       if (!job || job.cancelled || job.epoch !== clearEpoch) {
+        if (job && !job.cancelled && job.epoch !== clearEpoch && job.kind !== 'retry' && job.blob) {
+          await preservePendingVoice({
+            blob: job.blob,
+            durationMs: job.durationMs,
+            name: job.name || '',
+            reason: 'لغو شد — صدا محفوظ ماند؛ هر زمان بخواهی می‌توانی دوباره تبدیل یا حذفش کنی',
+            statusCode: 0,
+          });
+        }
         syncTxState();
         continue;
       }
