@@ -1156,6 +1156,7 @@ function startVAD(){ if(vadTimer) { clearTimeout(vadTimer); vadTimer=null; } let
 function stopVAD(){ if(vadTimer) clearTimeout(vadTimer); vadTimer=null; }
 
 function maybeFocusOutput(){
+  if (isRecording) return;
   const ae = document.activeElement;
   if (!ae || ae === els.output || ae === els.btnMic || ae === document.body) {
     try { els.output?.focus?.({ preventScroll: true }); } catch {}
@@ -1994,12 +1995,10 @@ els.btnClear.onclick = () => {
   }
   setBehaviorOpen(false);
   setToolsOpen(false);
-  if (isRecording || isTranscribing) {
-    clearEpoch++;
-    rtVersion++;
-    if (isRecording) cancelTranscription();
-    if (activeTxJob) activeTxJob.abortCtrl?.abort();
-  }
+  clearEpoch++;
+  rtVersion++;
+  if (isRecording) cancelTranscription();
+  if (activeTxJob) activeTxJob.abortCtrl?.abort();
   const prevText = els.output.value;
   els.output.value = '';
   Storage.clearDraft();

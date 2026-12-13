@@ -40,6 +40,7 @@ const fmtTimer = (ms) => {
 let state = 'idle'; // idle|recording|success|error
 let recordingStarting = false;
 let currentRec = null;
+let pendingStops = 0;
 const pillQueue = [];
 let activePillJob = null;
 let pillWorkerRunning = false;
@@ -49,7 +50,7 @@ let lastText = '';
 let waveRenderer = null;
 
 function isSending() {
-  return !!activePillJob || pillQueue.length > 0;
+  return !!activePillJob || pillQueue.length > 0 || pendingStops > 0;
 }
 
 function syncSendingBadge() {
@@ -181,7 +182,12 @@ function stopRecording() {
   if (currentRec && currentRec.startMs) {
     currentRec.durationMs = Math.round(performance.now() - currentRec.startMs);
   }
-  const wasDiscarded = !!currentRec?.discarded;
+  const recMeta = currentRec;
+  const wasDiscarded = !!recMeta?.discarded;
+  if (recMeta && !wasDiscarded) {
+    recMeta._countedPending = true;
+    pendingStops++;
+  }
   currentRec = null;
   timerStop();
   try { Audio.stop(); } catch {}
@@ -193,7 +199,6 @@ function cancelAll() {
   if (state === 'recording') {
     if (currentRec) currentRec.discarded = true;
     stopRecording();
-    return;
   }
   if (activePillJob?.aborter) {
     try { activePillJob.aborter.abort(); } catch {}
@@ -260,7 +265,12 @@ async function processPillQueue() {
 }
 
 async function handleAudioStop(blob, recMeta) {
+  if (recMeta?._countedPending) {
+    recMeta._countedPending = false;
+    pendingStops = Math.max(0, pendingStops - 1);
+  }
   if (recMeta?.discarded) {
+    syncSendingBadge();
     if (state !== 'recording') {
       setState('idle', '');
       refreshIdleEngine();
@@ -269,6 +279,7 @@ async function handleAudioStop(blob, recMeta) {
     return;
   }
   if (!blob || blob.size < 800) {
+    syncSendingBadge();
     if (state !== 'recording') setState('error', 'صدایی ضبط نشد');
     toast('صدایی نیست', 2000);
     return;
