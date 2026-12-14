@@ -193,11 +193,53 @@ export function mergeChunkTranscripts(orderedTexts) {
     .trim();
 }
 
+function probeBlobDurationSec(blob, timeoutMs = 1500) {
+  if (typeof document === 'undefined' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    let url = '';
+    const audio = document.createElement('audio');
+    const done = (val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      audio.onloadedmetadata = null;
+      audio.onerror = null;
+      try { audio.removeAttribute('src'); audio.load(); } catch {}
+      if (url) { try { URL.revokeObjectURL(url); } catch {} }
+      resolve(val);
+    };
+    const timer = setTimeout(() => done(null), timeoutMs);
+    audio.preload = 'metadata';
+    audio.onloadedmetadata = () => {
+      const d = Number(audio.duration);
+      done(Number.isFinite(d) && d > 0 ? d : null);
+    };
+    audio.onerror = () => done(null);
+    try {
+      url = URL.createObjectURL(blob);
+      audio.src = url;
+    } catch {
+      done(null);
+    }
+  });
+}
+
 async function decodeToMono16k(blob, targetRate, maxDurationSec, signal) {
   if (signal?.aborted) throw Object.assign(new Error('لغو شد'), { name: 'AbortError', aborted: true });
   const AudioCtx = window.AudioContext || window.webkitAudioContext;
   const OfflineCtx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
   if (!AudioCtx || !OfflineCtx) throw new Error('Web Audio API unavailable');
+
+  if (maxDurationSec) {
+    const probed = await probeBlobDurationSec(blob);
+    if (probed && probed > maxDurationSec) {
+      throw new Error('duration-exceeds-decode-cap');
+    }
+  }
+  if (signal?.aborted) throw Object.assign(new Error('لغو شد'), { name: 'AbortError', aborted: true });
 
   let ab = await blob.arrayBuffer();
   if (signal?.aborted) throw Object.assign(new Error('لغو شد'), { name: 'AbortError', aborted: true });

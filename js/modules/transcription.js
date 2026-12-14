@@ -836,11 +836,10 @@ export const Transcription = {
       const skipped = rawChain.filter(id => !hasKeyFor(id));
       if(skipped.length) Logger.log('info','STT بی‌کلید حذف شد', { skipped: skipped.map(e => sttPairLabel(e)) });
     }
-    try { Logger.rebuildProgress(chain); } catch (e) { Logger.log('warn','rebuildProgress failed', { msg:e.message }); }
-
     const signal = opts.signal;
     let targetChunks = [{ index: 0, blob, durationMs: opts.durationMs || 0 }];
     if (settings.audioOptimize !== false && opts.optimize !== false) {
+      try { Logger.rebuildProgress([]); } catch {}
       const optRes = await AudioOptimizer.optimizeForStt(blob, {
         durationMs: opts.durationMs || 0,
         signal,
@@ -869,6 +868,7 @@ export const Transcription = {
 
     let lastErr = null, usedEngine = '—', usedEngineKey = '—', rawText = '';
     if (targetChunks.length <= 1) {
+      try { Logger.rebuildProgress(chain); } catch (e) { Logger.log('warn','rebuildProgress failed', { msg:e.message }); }
       const singleBlob = targetChunks[0]?.blob || blob;
       const singleRes = await runChainForBlob(singleBlob, chain, signal, { quietProgress: false });
       rawText = singleRes.rawText;
