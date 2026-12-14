@@ -306,6 +306,7 @@ function loadSettings() {
   els.toggleRealtime.checked = s.realtime;
   els.toggleVad.checked = s.vad;
   els.toggleAutocopy.checked = s.autocopy;
+  if (els.toggleAudioOptimize) els.toggleAudioOptimize.checked = s.audioOptimize !== false;
   syncTonePrefUI(s.tonePref);
   renderCustomProviders();
   flowInit();
@@ -348,6 +349,7 @@ function saveSettings() {
       realtime: els.toggleRealtime.checked,
       vad: els.toggleVad.checked,
       autocopy: els.toggleAutocopy.checked,
+      audioOptimize: els.toggleAudioOptimize?.checked ?? true,
       tonePref: getSelectedTonePref(),
       sttChain: getSttChain(),
       polishChain: getPolishChain(),
@@ -717,6 +719,10 @@ export function mountSettingsModal(deps) {
   });
   els.toggleAutocopy.addEventListener('change', () => {
     Storage.saveSettings({ autocopy: els.toggleAutocopy.checked });
+    try { onSettingsSync(); } catch {}
+  });
+  els.toggleAudioOptimize?.addEventListener('change', () => {
+    Storage.saveSettings({ audioOptimize: els.toggleAudioOptimize.checked });
     try { onSettingsSync(); } catch {}
   });
 

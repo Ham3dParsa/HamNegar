@@ -7,6 +7,7 @@ import { canonicalize, hasKey as hasProviderKey, displayPair } from './provider.
 import { Quota } from './quota.js';
 import { Logger } from './logger.js';
 import { stripTimecodes, scrubSecrets, stripUrlSecret } from './format.js';
+import { AudioOptimizer, boundedMap, mergeChunkTranscripts } from './audioOptimizer.js';
 
 function fmt(code){ const m={400:'درخواست نامعتبر (400)',401:'کلید نامعتبر (401)',403:'دسترسی ممنوع (403)',404:'مدل پیدا نشد (404)',413:'ورودی طولانی (413)',429:'سهمیه یا ظرفیت پر شد (429)',500:'خطای سرور (500)',502:'خطای دروازه سرویس (502)',503:'مدل موقتاً شلوغ یا در دسترس نیست (503)',504:'تایم‌اوت سرور سرویس (504)'}; return m[code]||`HTTP ${code}` }
 function assertTrustedBase(base, allowed){
@@ -745,10 +746,79 @@ function hasKeyFor(entry){
 function hasKeyForPolish(entry){
   return hasKeyForProviderId(polishTargetOf(entry).providerId);
 }
+async function runChainForBlob(blob, chain, signal, { quietProgress = false, onRateLimit = null } = {}){
+  if (!blob || blob.size < MIN_AUDIO_BYTES) throw Object.assign(new Error('صدا خیلی کوتاهه'), { status: 400 });
+  let lastErr = null, usedEngine = '—', usedEngineKey = '—', rawText = '';
+  for (let i = 0; i < chain.length; i++) {
+    const entry = chain[i];
+    const id = typeof entry === 'object' ? entry.id : entry;
+    const isGroq = sttProviderOf(entry) === 'groq';
+    const label = sttPairLabel(entry);
+    if (signal?.aborted) {
+      if (!quietProgress) Logger.setProgress({ state: 'failed', index: i, total: chain.length, label: 'لغو شد' });
+      throw Object.assign(new Error('لغو شد'), { status: 0, aborted: true });
+    }
+    try {
+      if (!quietProgress) {
+        if (i === 0) {
+          Logger.setProgress({ state: 'trying', index: i, total: chain.length, label: `در حال تبدیل با ${label}…` });
+          Logger.toast(`در حال تبدیل با ${label}… (قدم ${i + 1} از ${chain.length})`, 3500);
+        } else {
+          Logger.setProgress({ state: 'trying', index: i, total: chain.length, label: `تلاش با ${label}…` });
+        }
+      }
+      const t = isGroq ? await queryGroq(blob, signal) : await queryGemini(blob, id, signal);
+      const tsCleaned = stripTimecodes(t);
+      if (tsCleaned.strippedCount > 0) {
+        Logger.log('warn', '[STT] مهر زمان از خروجی حذف شد', { model: id, strippedCount: tsCleaned.strippedCount, before: String(t || '').slice(0, 200), after: tsCleaned.text.slice(0, 200) });
+      }
+      const clean = tsCleaned.text;
+      if (!clean || !clean.trim()) {
+        const emptyErr = Object.assign(new Error(`پاسخ ${label} خالی بود — تلاش با مدل بعدی`), { status: 204 });
+        lastErr = emptyErr;
+        Logger.log('warn', `STT ${label} پاسخ خالی داد (${i + 1}/${chain.length})`, { model: id, size: blob.size });
+        if (!quietProgress) Logger.setProgress({ state: 'failed', index: i, total: chain.length, label: `پاسخ خالی از ${label}` + (i < chain.length - 1 ? ' — تلاش با بعدی…' : '') });
+        if (i < chain.length - 1) continue;
+        break;
+      }
+      rawText = clean.trim();
+      usedEngine = label;
+      usedEngineKey = isGroq ? 'groq' : id;
+      if (i > 0) Logger.log('info', `فالبک موفق: STT #${i + 1}/${chain.length} → ${label}`);
+      if (!quietProgress) {
+        Logger.setProgress({ state: 'done', index: i, total: chain.length, label: `با ${label} نشست` + (i > 0 ? ` (فالبک ${i + 1}/${chain.length})` : '') });
+        if (i > 0) Logger.toast(`✅ با ${label} نشست` + (i > 0 ? ` (فالبک ${i + 1}/${chain.length})` : ''), 2600);
+      }
+      break;
+    } catch (err) {
+      if (err.aborted || signal?.aborted) {
+        if (!quietProgress) Logger.setProgress({ state: 'failed', index: i, total: chain.length, label: 'لغو شد' });
+        throw err;
+      }
+      lastErr = err;
+      Logger.log('warn', `STT ${label} خطا (${i + 1}/${chain.length})`, { msg: err.message, status: err.status });
+      if (err.status === 429 && typeof onRateLimit === 'function') {
+        try { onRateLimit(); } catch {}
+      }
+      if (!quietProgress) {
+        Logger.setProgress({ state: 'failed', index: i, total: chain.length, label: `خطا ${label} — تلاش با بعدی…` });
+        if (err.status === 429) Logger.toast(`⚠️ سهمیه ${label} پر — تلاش با بعدی…`, 2000);
+        else if (err.status === 404) Logger.toast(`⚠️ ${label} پیدا نشد — بعدی…`, 2000);
+        else if (err.status === 401 || err.status === 403) Logger.toast(`⚠️ کلید ${label} نامعتبر — بعدی…`, 2000);
+      }
+      if (i === chain.length - 1) throw err;
+      if (err.status === 429) await new Promise(r => setTimeout(r, 600));
+      continue;
+    }
+  }
+  return { rawText, usedEngine, usedEngineKey, lastErr };
+}
+
 export const Transcription = {
   async transcribe(blob, opts={}){
     if(blob.size < MIN_AUDIO_BYTES) throw Object.assign(new Error('صدا خیلی کوتاهه'),{status:400});
-    const { sttChain, polishChain, polishEnabled } = Storage.getSettings();
+    const settings = Storage.getSettings();
+    const { sttChain, polishChain, polishEnabled } = settings;
     const rawChain = Array.isArray(sttChain) ? sttChain : STT_DEFAULTS.map(id => ({ id, providerId: id === 'groq' ? 'groq' : 'google', enabled: true }));
     if(rawChain.length === 0){
       throw Object.assign(new Error('زنجیره صوت به متن خالی است — از تب «مدل‌ها» یک مدل اضافه کن'),{status:400});
@@ -766,62 +836,110 @@ export const Transcription = {
       const skipped = rawChain.filter(id => !hasKeyFor(id));
       if(skipped.length) Logger.log('info','STT بی‌کلید حذف شد', { skipped: skipped.map(e => sttPairLabel(e)) });
     }
-    try { Logger.rebuildProgress(chain); } catch (e) { Logger.log('warn','rebuildProgress failed', { msg:e.message }); }
-    let lastErr=null, usedEngine='—', usedEngineKey='—', rawText='';
-    for(let i=0;i<chain.length;i++){
-      const entry = chain[i];
-      const id = typeof entry === 'object' ? entry.id : entry;
-      const isGroq = sttProviderOf(entry)==='groq';
-      const label = sttPairLabel(entry);
-      const signal = opts.signal;
-      if (signal?.aborted) {
-        Logger.setProgress({ state: 'failed', index: i, total: chain.length, label: `لغو شد` });
-        throw Object.assign(new Error('لغو شد'), { status: 0, aborted: true });
-      }
-      try{
-        if (i === 0) {
-          Logger.setProgress({ state: 'trying', index: i, total: chain.length, label: `در حال تبدیل با ${label}…` });
-          Logger.toast(`در حال تبدیل با ${label}… (قدم ${i + 1} از ${chain.length})`, 3500);
-        } else {
-          Logger.setProgress({ state: 'trying', index: i, total: chain.length, label: `تلاش با ${label}…` });
+    const signal = opts.signal;
+    let targetChunks = [{ index: 0, blob, durationMs: opts.durationMs || 0 }];
+    if (settings.audioOptimize !== false && opts.optimize !== false) {
+      try { Logger.rebuildProgress([]); } catch {}
+      const optRes = await AudioOptimizer.optimizeForStt(blob, {
+        durationMs: opts.durationMs || 0,
+        signal,
+        onProgress: ({ phase, done, total }) => {
+          if (phase === 'decode') {
+            Logger.setProgress({ state: 'trying', index: 0, total: Math.max(1, total), label: 'در حال آماده‌سازی و فشرده‌سازی صدا (۶۴kbps)…' });
+          } else if (phase === 'encode') {
+            Logger.setProgress({ state: 'trying', index: Math.max(0, done - 1), total: Math.max(1, total), label: `فشرده‌سازی صدا (${done}/${total})…` });
+          }
+        },
+      });
+      if (optRes?.chunks?.length) {
+        targetChunks = optRes.chunks;
+        if (optRes.optimized) {
+          Logger.log('info', '[صدا] بهینه‌سازی و چانک‌بندی روی دستگاه انجام شد', {
+            originalKB: +(optRes.originalBytes / 1024).toFixed(1),
+            optimizedKB: +(optRes.optimizedBytes / 1024).toFixed(1),
+            ratio: optRes.compressionRatio,
+            chunks: optRes.chunks.length,
+            durationSec: optRes.durationSec,
+            format: optRes.format,
+          });
         }
-        const t = isGroq ? await queryGroq(blob, signal) : await queryGemini(blob, id, signal);
-        const tsCleaned = stripTimecodes(t);
-        if(tsCleaned.strippedCount > 0){
-          Logger.log('warn','[STT] مهر زمان از خروجی حذف شد',{model:id, strippedCount:tsCleaned.strippedCount, before:String(t || '').slice(0,200), after:tsCleaned.text.slice(0,200)});
-        }
-        const clean = tsCleaned.text;
-        if (!clean || !clean.trim()) {
-          const emptyErr = Object.assign(new Error(`پاسخ ${label} خالی بود — تلاش با مدل بعدی`), { status: 204 });
-          lastErr = emptyErr;
-          Logger.log('warn', `STT ${label} پاسخ خالی داد (${i+1}/${chain.length})`, { model: id, size: blob.size });
-          Logger.setProgress({ state: 'failed', index: i, total: chain.length, label: `پاسخ خالی از ${label}` + (i < chain.length - 1 ? ' — تلاش با بعدی…' : '') });
-          if (i < chain.length - 1) continue;
-          break;
-        }
-        rawText = clean.trim();
-        usedEngine = label;
-        usedEngineKey = isGroq ? 'groq' : id;
-        if(i>0) Logger.log('info',`فالبک موفق: STT #${i+1}/${chain.length} → ${label}`);
-        Logger.setProgress({ state: 'done', index: i, total: chain.length, label: `با ${label} نشست` + (i>0?` (فالبک ${i+1}/${chain.length})`:'' ) });
-        if(i>0) Logger.toast(`✅ با ${label} نشست` + (i>0?` (فالبک ${i+1}/${chain.length})`:''), 2600);
-        break;
-      }catch(err){
-        if (err.aborted || signal?.aborted) {
-          Logger.setProgress({ state: 'failed', index: i, total: chain.length, label: `لغو شد` });
-          throw err;
-        }
-        lastErr=err;
-        Logger.log('warn',`STT ${label} خطا (${i+1}/${chain.length})`,{msg:err.message, status:err.status});
-        Logger.setProgress({ state: 'failed', index: i, total: chain.length, label: `خطا ${label} — تلاش با بعدی…` });
-        if (err.status === 429) Logger.toast(`⚠️ سهمیه ${label} پر — تلاش با بعدی…`, 2000);
-        else if (err.status === 404) Logger.toast(`⚠️ ${label} پیدا نشد — بعدی…`, 2000);
-        else if (err.status === 401 || err.status === 403) Logger.toast(`⚠️ کلید ${label} نامعتبر — بعدی…`, 2000);
-        if(i===chain.length-1) throw err;
-        if(err.status===429) await new Promise(r=>setTimeout(r,600));
-        continue;
       }
     }
+
+    let lastErr = null, usedEngine = '—', usedEngineKey = '—', rawText = '';
+    if (targetChunks.length <= 1) {
+      try { Logger.rebuildProgress(chain); } catch (e) { Logger.log('warn','rebuildProgress failed', { msg:e.message }); }
+      const singleBlob = targetChunks[0]?.blob || blob;
+      const singleRes = await runChainForBlob(singleBlob, chain, signal, { quietProgress: false });
+      rawText = singleRes.rawText;
+      usedEngine = singleRes.usedEngine;
+      usedEngineKey = singleRes.usedEngineKey;
+      lastErr = singleRes.lastErr;
+    } else {
+      const usableChunks = targetChunks.filter(c => c?.blob && c.blob.size >= MIN_AUDIO_BYTES);
+      if (usableChunks.length === 0) throw Object.assign(new Error('صدا خیلی کوتاهه'), { status: 400 });
+      try { Logger.rebuildProgress([]); } catch {}
+      let doneCount = 0;
+      let maxActive = 2;
+      let activeCount = 0;
+      let cooldownUntil = 0;
+      const onRateLimit = () => {
+        if (maxActive > 1) Logger.log('warn', '[STT] کاهش هم‌زمانی چانک‌ها به ۱ پس از خطای ۴۲۹');
+        maxActive = 1;
+        cooldownUntil = Math.max(cooldownUntil, Date.now() + 1200);
+      };
+      const acquireSlot = async () => {
+        while (true) {
+          if (signal?.aborted) throw Object.assign(new Error('لغو شد'), { status: 0, aborted: true });
+          const now = Date.now();
+          if (now < cooldownUntil) {
+            await new Promise(r => setTimeout(r, Math.min(400, cooldownUntil - now)));
+            continue;
+          }
+          if (activeCount < maxActive) {
+            activeCount++;
+            return;
+          }
+          await new Promise(r => setTimeout(r, 80));
+        }
+      };
+
+      Logger.setProgress({ state: 'trying', index: 0, total: usableChunks.length, label: `در حال تبدیل ${usableChunks.length} بخش به صورت موازی…` });
+      const chunkResults = await boundedMap(usableChunks, 2, async (chunk) => {
+        await acquireSlot();
+        try {
+          const res = await runChainForBlob(chunk.blob, chain, signal, { quietProgress: true, onRateLimit });
+          doneCount++;
+          Logger.setProgress({
+            state: doneCount === usableChunks.length ? 'done' : 'trying',
+            index: Math.max(0, doneCount - 1),
+            total: usableChunks.length,
+            label: doneCount === usableChunks.length
+              ? `هر ${usableChunks.length} بخش با ${res.usedEngine || 'STT'} تبدیل شد`
+              : `در حال تبدیل بخش ${doneCount} از ${usableChunks.length}${maxActive === 1 ? ' (تکی)' : ''}…`,
+          });
+          return res;
+        } catch (err) {
+          if (err?.aborted || err?.name === 'AbortError' || signal?.aborted) throw err;
+          doneCount++;
+          Logger.log('warn', `[STT] بخش ${chunk.index + 1} تبدیل نشد — بقیه ادامه می‌یابند`, { status: err?.status, msg: err?.message });
+          return { rawText: '', usedEngine: '—', usedEngineKey: '—', lastErr: err, failed: true };
+        } finally {
+          activeCount = Math.max(0, activeCount - 1);
+        }
+      }, signal);
+      const failedChunks = chunkResults.filter(r => r.failed);
+      if (failedChunks.length === chunkResults.length) throw failedChunks[0].lastErr;
+      if (failedChunks.length > 0) {
+        Logger.toast(`⚠️ ${failedChunks.length} از ${chunkResults.length} بخش تبدیل نشد — متن بقیه بخش‌ها درج شد`, 4000);
+      }
+      rawText = mergeChunkTranscripts(chunkResults.map(r => r.rawText));
+      const firstOk = chunkResults.find(r => r.rawText);
+      usedEngine = firstOk?.usedEngine || '—';
+      usedEngineKey = firstOk?.usedEngineKey || '—';
+      lastErr = chunkResults.find(r => r.lastErr)?.lastErr || null;
+    }
+
     if(!rawText){
       if(lastErr && lastErr.status !== 204) throw lastErr;
       throw Object.assign(new Error('گفتاری در صدا تشخیص داده نشد — کمی واضح‌تر یا نزدیک‌تر به میکروفون صحبت کن'), { status: 204 });
