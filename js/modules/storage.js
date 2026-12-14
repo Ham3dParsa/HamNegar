@@ -240,6 +240,7 @@ const KEYS = {
   REPORT_COLLAPSED: 'REPORT_COLLAPSED',
   MODEL_CATALOG: 'MODEL_CATALOG_V1',
   TRANSLATE_MODEL: 'TRANSLATE_MODEL_V1',
+  AUDIO_OPTIMIZE: 'AUDIO_OPTIMIZE',
 };
 
 function normalizeTranslateModel(raw){
@@ -394,6 +395,7 @@ function assembleSettings(sttChain, polishChain, customProviders){
     realtime: localStorage.getItem(KEYS.REALTIME) === '1',
     vad: localStorage.getItem(KEYS.VAD) !== '0',
     autocopy: localStorage.getItem(KEYS.AUTOCOPY) === '1',
+    audioOptimize: localStorage.getItem(KEYS.AUDIO_OPTIMIZE) !== '0',
     logCollapsed: logColRaw === null ? true : logColRaw === '1',
     reportCollapsed: repColRaw === null ? true : repColRaw === '1',
     translateModel: normalizeTranslateModel(localStorage.getItem(KEYS.TRANSLATE_MODEL)),
@@ -641,6 +643,7 @@ export const Storage = {
     if ('realtime' in patch) localStorage.setItem(KEYS.REALTIME, patch.realtime ? '1' : '0');
     if ('vad' in patch) localStorage.setItem(KEYS.VAD, patch.vad ? '1' : '0');
     if ('autocopy' in patch) localStorage.setItem(KEYS.AUTOCOPY, patch.autocopy ? '1' : '0');
+    if ('audioOptimize' in patch) localStorage.setItem(KEYS.AUDIO_OPTIMIZE, patch.audioOptimize ? '1' : '0');
     if ('logCollapsed' in patch) localStorage.setItem(KEYS.LOG_COLLAPSED, patch.logCollapsed ? '1' : '0');
     if ('reportCollapsed' in patch) localStorage.setItem(KEYS.REPORT_COLLAPSED, patch.reportCollapsed ? '1' : '0');
     if ('translateModel' in patch) {
@@ -839,6 +842,7 @@ export const Storage = {
         realtime: s.realtime,
         vad: s.vad,
         autocopy: s.autocopy,
+        audioOptimize: s.audioOptimize,
         wave: Storage.getWave(),
         dict: Storage.getDict(),
         tools: Storage.getToolsConfig(),
@@ -863,7 +867,7 @@ export const Storage = {
     let sttChain = Array.isArray(p.sttChain) ? normalizeSTTChain(p.sttChain) : normalizeSTTChain(STT_DEFAULTS);
     let polishChain = Array.isArray(p.polishChain) ? normalizePolishChain(p.polishChain) : POLISH_DEFAULTS.map(e => ({ ...e }));
     const patch = { sttChain, polishChain };
-    for (const k of ['polishEnabled', 'realtime', 'vad', 'autocopy']) {
+    for (const k of ['polishEnabled', 'realtime', 'vad', 'autocopy', 'audioOptimize']) {
       if (typeof p[k] === 'boolean') patch[k] = p[k];
     }
     if (p.tonePref === 'formal' || p.tonePref === 'preserve') patch.tonePref = p.tonePref;

@@ -28,7 +28,7 @@ const els = {
   output: $('output'), statusText: $('status-text'), statusDot: $('status-dot'),
   modal: $('settings-modal'), keyGroq: $('key-groq'), keyGemini: $('key-gemini'), keyOpenrouter: $('key-openrouter'),
   groqBaseUrl: $('groq-base-url'), openrouterBaseUrl: $('openrouter-base-url'),
-  toggleRealtime: $('toggle-realtime'), toggleVad: $('toggle-vad'), toggleAutocopy: $('toggle-autocopy'),
+  toggleRealtime: $('toggle-realtime'), toggleVad: $('toggle-vad'), toggleAutocopy: $('toggle-autocopy'), toggleAudioOptimize: $('toggle-audio-optimize'),
   togglePolish: $('toggle-polish'),
   sttChain: $('stt-chain'), polishChain: $('polish-chain'),
   wave: $('wave'), fileWarn: $('file-warning'),
@@ -1579,7 +1579,7 @@ async function tryAutocopy(text) {
 }
 
 // Student & long-form audio file transcription (mp3/m4a/wav/ogg/webm)
-const MAX_AUDIO_BYTES = 24 * 1024 * 1024;
+const MAX_AUDIO_BYTES = 120 * 1024 * 1024;
 async function transcribeAudioFile(file) {
   if (!file) return;
   if (!hasReadySttConfig()) {
@@ -1589,7 +1589,7 @@ async function transcribeAudioFile(file) {
     return;
   }
   if (file.size > MAX_AUDIO_BYTES) {
-    Logger.toast('حجم فایل بیشتر از ۲۴ مگابایت است — فایل کوتاه‌تری انتخاب کن', 4000);
+    Logger.toast('حجم فایل بیشتر از ۱۲۰ مگابایت است — فایل کوتاه‌تری انتخاب کن', 4000);
     Logger.setStatus('فایل صوتی بزرگ‌تر از حد مجاز است', 'warn');
     return;
   }

@@ -2,6 +2,12 @@
 
 همه تغییرات مهم این پروژه اینجا ثبت می‌شود. فرمت بر اساس [Keep a Changelog](https://keepachangelog.com/fa/1.0.0/) و نسخه‌گذاری `MAJOR.MINOR.PATCH`.
 
+## [0.7.0] - 2026-12-14
+### Added
+- **موتور بهینه‌سازی و فشرده‌سازی صدا روی دستگاه کاربر (`js/modules/audioOptimizer.js`, `js/modules/audioOptimizer.worker.js`):** تبدیل خودکار فایل‌های صوتی سنگین و ضبط‌های طولانی به مونو ۱۶kHz (انکود `Opus @ 64kbps` با `WebCodecs AudioEncoder` در Web Worker به همراه Fallback استاندارد `16kHz Mono WAV`)، برش هوشمند در نقاط سکوت و کم‌انرژی (`findBestSplitSample`, `planChunkBoundaries`) برای جلوگیری از قطع کلمات، و عبور بدون سربار برای ضبط‌های کوتاه و سبک.
+- **تبدیل موازی و ادغام مرتب چانک‌ها (`js/modules/transcription.js`):** پردازش هم‌زمان محدود چانک‌ها (`boundedMap` با حداکثر ۲ درخواست هم‌زمان)، حفظ ترتیب دقیق زمانی فایل اصلی (`mergeChunkTranscripts`)، اجرای یک‌باره پالایش و ثبت یکپارچه سهمیه (`Quota.record`).
+- **تنظیمات و افزایش سقف آپلود (`index.html`, `js/modules/storage.js`, `js/modules/settingsModal.js`, `js/app.js`):** افزودن کلید `audioOptimize` (پیش‌فرض روشن) در تنظیمات، افزایش سقف آپلود فایل ورودی به ۱۲۰ مگابایت، و نمایش پیشرفت دو فازی فشرده‌سازی و تبدیل بخش‌ها در `#stt-progress`.
+
 ## [0.6.62] - 2026-12-13
 ### Changed
 - **حذف گلوگاه انتظار پس از ضبط و امکان صحبت بلافاصله در حین تبدیل ویس‌های قبلی (`js/app.js`, `js/modules/pill.js`, `index.html`, `css/app.css`):** جداسازی چرخه ضبط از صف پس‌زمینه تبدیل (FIFO) در صفحه اصلی و قرص شناور (`Pill`)؛ دکمه میکروفون پس از توقف ضبط بلافاصله آماده ضبط بعدی است و نمایشگر پیشرفت `#stt-progress` با شمارنده صف (`#progress-queue`) و دکمه توقف مستقل (`#progress-cancel`) در پس‌زمینه کار می‌کند.
