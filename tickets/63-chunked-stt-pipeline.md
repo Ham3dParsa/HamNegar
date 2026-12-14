@@ -1,7 +1,7 @@
 # Ticket 63 — Chunked STT Pipeline & Storage Settings
 
 ## Domain & Seam
-- **Storage Seam:** `js/modules/storage.js` (`audioOptimize: true`, `audioTargetBitrate: 64000` in defaults & normalizer)
+- **Storage Seam:** `js/modules/storage.js` (`audioOptimize: true` in defaults & normalizer; target bitrate `64000` lives in `DEFAULT_AUDIO_PROFILE`)
 - **Transcription Seam:** `js/modules/transcription.js` (`mergeChunkTranscripts`, `transcribeChunked`, adaptive concurrency)
 - **Tests (TDD):** `js/modules/audioOptimizer.test.mjs`
 

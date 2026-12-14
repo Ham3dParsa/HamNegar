@@ -424,8 +424,11 @@ export const AudioOptimizer = {
       if (err?.aborted || err?.name === 'AbortError' || signal?.aborted) throw err;
       // A clip too long for a safe in-memory decode must not be uploaded whole:
       // the original can exceed provider inline limits (Gemini ~20MB, Groq 25MB) and fail with 413.
-      if (err?.message === 'duration-exceeds-decode-cap' && originalBytes > 20 * 1024 * 1024) {
-        throw Object.assign(new Error('فایل صوتی بیش از حد طولانی است — فایل کوتاه‌تری انتخاب کن'), { status: 413 });
+      if (err?.message === 'duration-exceeds-decode-cap') {
+        const safeWholeUploadBytes = 12 * 1024 * 1024;
+        if (originalBytes > safeWholeUploadBytes) {
+          throw Object.assign(new Error('فایل صوتی بیش از حد طولانی است — فایل کوتاه‌تری انتخاب کن'), { status: 413 });
+        }
       }
       // Graceful fallback: never lose user audio on exotic codec or decode failure
       return {
