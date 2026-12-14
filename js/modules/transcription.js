@@ -746,7 +746,7 @@ function hasKeyFor(entry){
 function hasKeyForPolish(entry){
   return hasKeyForProviderId(polishTargetOf(entry).providerId);
 }
-async function runChainForBlob(blob, chain, signal, { quietProgress = false } = {}){
+async function runChainForBlob(blob, chain, signal, { quietProgress = false, onRateLimit = null } = {}){
   if (!blob || blob.size < MIN_AUDIO_BYTES) throw Object.assign(new Error('صدا خیلی کوتاهه'), { status: 400 });
   let lastErr = null, usedEngine = '—', usedEngineKey = '—', rawText = '';
   for (let i = 0; i < chain.length; i++) {
@@ -797,6 +797,9 @@ async function runChainForBlob(blob, chain, signal, { quietProgress = false } = 
       }
       lastErr = err;
       Logger.log('warn', `STT ${label} خطا (${i + 1}/${chain.length})`, { msg: err.message, status: err.status });
+      if (err.status === 429 && typeof onRateLimit === 'function') {
+        try { onRateLimit(); } catch {}
+      }
       if (!quietProgress) {
         Logger.setProgress({ state: 'failed', index: i, total: chain.length, label: `خطا ${label} — تلاش با بعدی…` });
         if (err.status === 429) Logger.toast(`⚠️ سهمیه ${label} پر — تلاش با بعدی…`, 2000);
@@ -875,20 +878,50 @@ export const Transcription = {
     } else {
       const usableChunks = targetChunks.filter(c => c?.blob && c.blob.size >= MIN_AUDIO_BYTES);
       if (usableChunks.length === 0) throw Object.assign(new Error('صدا خیلی کوتاهه'), { status: 400 });
+      try { Logger.rebuildProgress([]); } catch {}
       let doneCount = 0;
+      let maxActive = 2;
+      let activeCount = 0;
+      let cooldownUntil = 0;
+      const onRateLimit = () => {
+        if (maxActive > 1) Logger.log('warn', '[STT] کاهش هم‌زمانی چانک‌ها به ۱ پس از خطای ۴۲۹');
+        maxActive = 1;
+        cooldownUntil = Math.max(cooldownUntil, Date.now() + 1200);
+      };
+      const acquireSlot = async () => {
+        while (true) {
+          if (signal?.aborted) throw Object.assign(new Error('لغو شد'), { status: 0, aborted: true });
+          const now = Date.now();
+          if (now < cooldownUntil) {
+            await new Promise(r => setTimeout(r, Math.min(400, cooldownUntil - now)));
+            continue;
+          }
+          if (activeCount < maxActive) {
+            activeCount++;
+            return;
+          }
+          await new Promise(r => setTimeout(r, 80));
+        }
+      };
+
       Logger.setProgress({ state: 'trying', index: 0, total: usableChunks.length, label: `در حال تبدیل ${usableChunks.length} بخش به صورت موازی…` });
       const chunkResults = await boundedMap(usableChunks, 2, async (chunk) => {
-        const res = await runChainForBlob(chunk.blob, chain, signal, { quietProgress: true });
-        doneCount++;
-        Logger.setProgress({
-          state: doneCount === usableChunks.length ? 'done' : 'trying',
-          index: Math.max(0, doneCount - 1),
-          total: usableChunks.length,
-          label: doneCount === usableChunks.length
-            ? `هر ${usableChunks.length} بخش با ${res.usedEngine || 'STT'} تبدیل شد`
-            : `در حال تبدیل بخش ${doneCount} از ${usableChunks.length}…`,
-        });
-        return res;
+        await acquireSlot();
+        try {
+          const res = await runChainForBlob(chunk.blob, chain, signal, { quietProgress: true, onRateLimit });
+          doneCount++;
+          Logger.setProgress({
+            state: doneCount === usableChunks.length ? 'done' : 'trying',
+            index: Math.max(0, doneCount - 1),
+            total: usableChunks.length,
+            label: doneCount === usableChunks.length
+              ? `هر ${usableChunks.length} بخش با ${res.usedEngine || 'STT'} تبدیل شد`
+              : `در حال تبدیل بخش ${doneCount} از ${usableChunks.length}${maxActive === 1 ? ' (تکی)' : ''}…`,
+          });
+          return res;
+        } finally {
+          activeCount = Math.max(0, activeCount - 1);
+        }
       }, signal);
       rawText = mergeChunkTranscripts(chunkResults.map(r => r.rawText));
       const firstOk = chunkResults.find(r => r.rawText);

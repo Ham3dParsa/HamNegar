@@ -1579,7 +1579,7 @@ async function tryAutocopy(text) {
 }
 
 // Student & long-form audio file transcription (mp3/m4a/wav/ogg/webm)
-const MAX_AUDIO_BYTES = 120 * 1024 * 1024;
+const MAX_AUDIO_BYTES = 48 * 1024 * 1024;
 async function transcribeAudioFile(file) {
   if (!file) return;
   if (!hasReadySttConfig()) {
@@ -1589,7 +1589,7 @@ async function transcribeAudioFile(file) {
     return;
   }
   if (file.size > MAX_AUDIO_BYTES) {
-    Logger.toast('حجم فایل بیشتر از ۱۲۰ مگابایت است — فایل کوتاه‌تری انتخاب کن', 4000);
+    Logger.toast('حجم فایل بیشتر از ۴۸ مگابایت است — فایل کوتاه‌تری انتخاب کن', 4000);
     Logger.setStatus('فایل صوتی بزرگ‌تر از حد مجاز است', 'warn');
     return;
   }

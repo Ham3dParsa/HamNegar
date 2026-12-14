@@ -31,9 +31,13 @@ test('shouldOptimizeBlob skips already-compact short opus/webm recordings', () =
     shouldOptimizeBlob({ size: 3_200_000, type: 'audio/mpeg', durationMs: 100_000 }),
     true,
   );
-  // Too tiny (< 800 bytes) — skip
+  // Too tiny (< 800 bytes) or above OOM decode cap (> 48MB) — skip
   assert.equal(
     shouldOptimizeBlob({ size: 400, type: 'audio/webm', durationMs: 0 }),
+    false,
+  );
+  assert.equal(
+    shouldOptimizeBlob({ size: 60 * 1024 * 1024, type: 'audio/mpeg', durationMs: 3600_000 }),
     false,
   );
 });

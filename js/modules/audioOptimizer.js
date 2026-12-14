@@ -14,6 +14,8 @@ export const DEFAULT_AUDIO_PROFILE = Object.freeze({
   silenceWindowSec: 5,
   minChunkSec: 15,
   maxDirectBytes: 3 * 1024 * 1024, // <= 3MB compact opus/webm under chunkTargetSec skips re-encode
+  maxDecodeInputBytes: 48 * 1024 * 1024, // prevent tab OOM on huge files
+  maxDecodeDurationSec: 45 * 60, // 45 min max in-memory decode
 });
 
 const MIN_AUDIO_BYTES = 800;
@@ -21,6 +23,7 @@ const MIN_AUDIO_BYTES = 800;
 export function shouldOptimizeBlob(meta = {}, profile = DEFAULT_AUDIO_PROFILE) {
   const size = Number(meta.size) || 0;
   if (size < MIN_AUDIO_BYTES) return false;
+  if (profile.maxDecodeInputBytes && size > profile.maxDecodeInputBytes) return false;
   const type = String(meta.type || '').toLowerCase();
   const durationSec = (Number(meta.durationMs) || 0) / 1000;
   const isCompactOpus = /webm|ogg|opus/.test(type);
@@ -190,13 +193,13 @@ export function mergeChunkTranscripts(orderedTexts) {
     .trim();
 }
 
-async function decodeToMono16k(blob, targetRate, signal) {
+async function decodeToMono16k(blob, targetRate, maxDurationSec, signal) {
   if (signal?.aborted) throw Object.assign(new Error('لغو شد'), { name: 'AbortError', aborted: true });
   const AudioCtx = window.AudioContext || window.webkitAudioContext;
   const OfflineCtx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
   if (!AudioCtx || !OfflineCtx) throw new Error('Web Audio API unavailable');
 
-  const ab = await blob.arrayBuffer();
+  let ab = await blob.arrayBuffer();
   if (signal?.aborted) throw Object.assign(new Error('لغو شد'), { name: 'AbortError', aborted: true });
 
   const ctx = new AudioCtx();
@@ -204,11 +207,16 @@ async function decodeToMono16k(blob, targetRate, signal) {
   try {
     decoded = await ctx.decodeAudioData(ab);
   } finally {
+    ab = null;
     try { await ctx.close(); } catch {}
   }
   if (signal?.aborted) throw Object.assign(new Error('لغو شد'), { name: 'AbortError', aborted: true });
 
   const durationSec = decoded.duration || (decoded.length / decoded.sampleRate);
+  if (maxDurationSec && durationSec > maxDurationSec) {
+    decoded = null;
+    throw new Error('duration-exceeds-decode-cap');
+  }
   const outLength = Math.max(1, Math.ceil(durationSec * targetRate));
   const offline = new OfflineCtx(1, outLength, targetRate);
   const src = offline.createBufferSource();
@@ -216,6 +224,7 @@ async function decodeToMono16k(blob, targetRate, signal) {
   src.connect(offline.destination);
   src.start(0);
   const rendered = await offline.startRendering();
+  decoded = null;
   return {
     pcm: rendered.getChannelData(0),
     sampleRate: targetRate,
@@ -301,7 +310,7 @@ export const AudioOptimizer = {
 
     try {
       onProgress?.({ phase: 'decode', done: 0, total: 1 });
-      const { pcm, sampleRate, durationSec } = await decodeToMono16k(blob, profile.sampleRate, signal);
+      const { pcm, sampleRate, durationSec } = await decodeToMono16k(blob, profile.sampleRate, profile.maxDecodeDurationSec, signal);
       const boundaries = planChunkBoundaries(pcm, sampleRate, profile);
 
       // If short enough and already smaller than 16kHz WAV would be, skip re-encoding
@@ -342,8 +351,10 @@ export const AudioOptimizer = {
       }, signal);
 
       const optimizedBytes = chunks.reduce((acc, c) => acc + (c.bytes || 0), 0);
-      // If single-chunk re-encode ended up larger than original (e.g. already-compact file), keep original
-      if (chunks.length === 1 && optimizedBytes >= originalBytes) {
+      // Never bloat upload size above original when original already fits in a single direct upload
+      const maxSingleUploadBytes = 24 * 1024 * 1024;
+      if ((chunks.length === 1 && optimizedBytes >= originalBytes)
+        || (chunks.length > 1 && originalBytes <= maxSingleUploadBytes && optimizedBytes > originalBytes * 1.15)) {
         return {
           chunks: [{ index: 0, blob, startSec: 0, endSec: +durationSec.toFixed(2), durationMs: Math.round(durationSec * 1000), bytes: originalBytes, mimeType: blob.type || 'audio/webm' }],
           optimized: false,
