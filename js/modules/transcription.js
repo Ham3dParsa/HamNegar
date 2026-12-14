@@ -919,10 +919,20 @@ export const Transcription = {
               : `در حال تبدیل بخش ${doneCount} از ${usableChunks.length}${maxActive === 1 ? ' (تکی)' : ''}…`,
           });
           return res;
+        } catch (err) {
+          if (err?.aborted || err?.name === 'AbortError' || signal?.aborted) throw err;
+          doneCount++;
+          Logger.log('warn', `[STT] بخش ${chunk.index + 1} تبدیل نشد — بقیه ادامه می‌یابند`, { status: err?.status, msg: err?.message });
+          return { rawText: '', usedEngine: '—', usedEngineKey: '—', lastErr: err, failed: true };
         } finally {
           activeCount = Math.max(0, activeCount - 1);
         }
       }, signal);
+      const failedChunks = chunkResults.filter(r => r.failed);
+      if (failedChunks.length === chunkResults.length) throw failedChunks[0].lastErr;
+      if (failedChunks.length > 0) {
+        Logger.toast(`⚠️ ${failedChunks.length} از ${chunkResults.length} بخش تبدیل نشد — متن بقیه بخش‌ها درج شد`, 4000);
+      }
       rawText = mergeChunkTranscripts(chunkResults.map(r => r.rawText));
       const firstOk = chunkResults.find(r => r.rawText);
       usedEngine = firstOk?.usedEngine || '—';

@@ -15,7 +15,7 @@ export const DEFAULT_AUDIO_PROFILE = Object.freeze({
   minChunkSec: 15,
   maxDirectBytes: 3 * 1024 * 1024, // <= 3MB compact opus/webm under chunkTargetSec skips re-encode
   maxDecodeInputBytes: 48 * 1024 * 1024, // prevent tab OOM on huge files
-  maxDecodeDurationSec: 45 * 60, // 45 min max in-memory decode
+  maxDecodeDurationSec: 20 * 60, // 20 min max in-memory decode (~<=460MB Float32 peak)
 });
 
 const MIN_AUDIO_BYTES = 800;
@@ -235,7 +235,7 @@ async function decodeToMono16k(blob, targetRate, maxDurationSec, signal) {
 
   if (maxDurationSec) {
     const probed = await probeBlobDurationSec(blob);
-    if (probed && probed > maxDurationSec) {
+    if ((probed && probed > maxDurationSec) || (!probed && blob.size > 16 * 1024 * 1024)) {
       throw new Error('duration-exceeds-decode-cap');
     }
   }
