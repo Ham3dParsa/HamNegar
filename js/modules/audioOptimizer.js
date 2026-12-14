@@ -235,9 +235,10 @@ async function decodeToMono16k(blob, targetRate, maxDurationSec, signal) {
 
   if (maxDurationSec) {
     const probed = await probeBlobDurationSec(blob);
-    if ((probed && probed > maxDurationSec) || (!probed && blob.size > 16 * 1024 * 1024)) {
-      throw new Error('duration-exceeds-decode-cap');
-    }
+    // Unknown duration is unsafe to decode blindly: a low-bitrate file can still expand to
+    // hundreds of MB of Float32 PCM before the post-decode check can fire.
+    if (probed != null && probed > maxDurationSec) throw new Error('duration-exceeds-decode-cap');
+    if (probed == null && blob.size > 4 * 1024 * 1024) throw new Error('duration-exceeds-decode-cap');
   }
   if (signal?.aborted) throw Object.assign(new Error('لغو شد'), { name: 'AbortError', aborted: true });
 
